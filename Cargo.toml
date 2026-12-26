@@ -43,6 +43,8 @@ members = [
     "wstr",
 ]
 default-members = ["desktop"]
+# Changed copies of two crates, for those who build something with them
+exclude = ["wgpu"]
 resolver = "2"
 
 [workspace.package]
