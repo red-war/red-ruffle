@@ -1,5 +1,6 @@
 use crate::avm2::function::display_function;
 use crate::avm2::method::Method;
+use crate::avm2::profile;
 use crate::string::WString;
 use gc_arena::Collect;
 
@@ -17,6 +18,14 @@ pub struct CallStack<'gc> {
 impl<'gc> CallStack<'gc> {
     pub fn new() -> Self {
         Self { stack: Vec::new() }
+    }
+
+    /// Has to be called before this changes, for those who want to know how long functions take.
+    #[inline(always)]
+    pub fn note_time(&self) {
+        if profile::is_due() {
+            profile::note(&self.stack);
+        }
     }
 
     pub fn push(&mut self, method: Method<'gc>) {

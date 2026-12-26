@@ -28,9 +28,11 @@ use fnv::{FnvHashMap, FnvHashSet};
 use rand::SeedableRng;
 use rand::rngs::{SmallRng, SysRng};
 use rand::seq::IndexedRandom;
+use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::filters::Filter;
 use selector::{Comparison, Condition, Path, Place, Relation, Step, matches};
 use serde_json::{Map, Value as Json, json};
+use std::collections::BTreeMap;
 use swf::{Point, Rectangle, Twips};
 
 /// How deep to look into objects within objects, how many parts of one to show, and how many of all that
@@ -138,6 +140,54 @@ struct Selected {
 
     /// How many levels the wrapper is above the object.
     level: usize,
+}
+
+/// How much of what there is on the stage.
+#[derive(Default)]
+struct Census {
+    /// All of them, and those that aren't hidden.
+    kinds: BTreeMap<&'static str, [u32; 2]>,
+    deepest: usize,
+    playing: u32,
+    filtered: u32,
+    cached: u32,
+    blended: u32,
+    masked: u32,
+    pixels: u64,
+}
+
+/// Something on the stage, with the number of objects in it.
+#[derive(Default)]
+struct Part {
+    name: String,
+    count: u32,
+
+    /// How many of them are directly in this one.
+    children: usize,
+    parts: Vec<Self>,
+}
+
+impl Part {
+    /// Smaller parts don't matter.
+    const MIN: u32 = 20;
+
+    fn describe(&self, whole: u32, level: usize, text: &mut String) {
+        use std::fmt::Write;
+
+        let (count, children) = (self.count, self.children);
+        let _ = writeln!(
+            text,
+            "{:1$}{count} in {2} ({children} parts)",
+            "",
+            level * 2,
+            self.name
+        );
+        for part in &self.parts {
+            if part.count * 25 >= whole {
+                part.describe(whole, level + 1, text);
+            }
+        }
+    }
 }
 
 /// Looks at the stage for one description.
@@ -279,6 +329,118 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
                 self.add_outline(child, level + 1, depth, lines);
             }
         }
+    }
+
+    /// Counts what's on the stage, and tells which parts of it have most of that. This is only about how much
+    /// work it is to show all of it.
+    pub fn census(&mut self) -> String {
+        use std::fmt::Write;
+
+        let mut census = Census::default();
+        let whole = self.count(self.stage(), true, 0, &mut census);
+        let kinds = census
+            .kinds
+            .iter()
+            .map(|(kind, [all, shown])| format!("{all} {kind} ({shown} shown)"));
+        let mut text = format!(
+            "stage: {} objects, up to {} levels deep: {}\n",
+            whole.count,
+            census.deepest,
+            kinds.collect::<Vec<_>>().join(", "),
+        );
+        let _ = writeln!(
+            text,
+            "of those shown: {} clips play, {} have filters, {} are cached, {} blend, {} are masked; \
+             pictures have {:.1} million pixels",
+            census.playing,
+            census.filtered,
+            census.cached,
+            census.blended,
+            census.masked,
+            census.pixels as f64 / 1e6,
+        );
+        let context = self.context();
+        let mut listeners: Vec<_> = context.avm2.broadcast_listeners().collect();
+        listeners.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let listeners = listeners
+            .iter()
+            .map(|(event, count)| format!("{count} to {event}"));
+        let listeners = listeners.collect::<Vec<_>>().join(", ");
+        let _ = writeln!(
+            text,
+            "listening: {listeners}; {} timers",
+            context.timers.len()
+        );
+        whole.describe(whole.count, 0, &mut text);
+        text
+    }
+
+    fn count(
+        &mut self,
+        object: DisplayObject<'gc>,
+        is_shown: bool,
+        level: usize,
+        census: &mut Census,
+    ) -> Part {
+        let is_shown = is_shown && object.visible();
+        let kind = match object {
+            DisplayObject::Stage(_) => "stage",
+            DisplayObject::Bitmap(bitmap) => {
+                if is_shown {
+                    let [width, height] = [bitmap.bitmap_width(), bitmap.bitmap_height()];
+                    census.pixels += u64::from(width) * u64::from(height);
+                }
+                "bitmaps"
+            }
+            DisplayObject::Avm1Button(_) | DisplayObject::Avm2Button(_) => "buttons",
+            DisplayObject::EditText(_) => "text fields",
+            DisplayObject::TextLine(_) | DisplayObject::Text(_) => "texts",
+            DisplayObject::Graphic(_) | DisplayObject::MorphShape(_) => "shapes",
+            DisplayObject::MovieClip(clip) => {
+                census.playing += u32::from(is_shown && clip.playing() && clip.header_frames() > 1);
+                "clips"
+            }
+            DisplayObject::Video(_) => "videos",
+            DisplayObject::LoaderDisplay(_) => "loaders",
+        };
+        let [all, shown] = census.kinds.entry(kind).or_default();
+        *all += 1;
+        if is_shown {
+            *shown += 1;
+            census.filtered += u32::from(!object.filters().is_empty());
+            census.cached += u32::from(object.is_bitmap_cached());
+            census.blended += u32::from(object.blend_mode() != ExtendedBlendMode::Normal);
+            census.masked += u32::from(object.masker().is_some());
+        }
+        census.deepest = census.deepest.max(level);
+
+        let children = self.children(object);
+        let mut part = Part {
+            count: 1,
+            children: children.len(),
+            ..Part::default()
+        };
+        for child in children {
+            let child = self.count(child, is_shown, level + 1, census);
+            part.count += child.count;
+            if child.count >= Part::MIN {
+                part.parts.push(child);
+            }
+        }
+        if part.count >= Part::MIN {
+            part.name = self
+                .class_names(object)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(name) = object.name() {
+                part.name += &format!(" #{name}");
+            }
+            if !is_shown {
+                part.name += " hidden";
+            }
+        }
+        part
     }
 
     /// What the movie would consider to be clicked at this place of the stage.

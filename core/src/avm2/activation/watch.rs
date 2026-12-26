@@ -97,7 +97,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
     /// Stands for how much has been done so far, by the number of calls and branches.
     fn work_done(&self) -> u64 {
-        self.context.avm2.earlier_actions + *self.context.actions_since_timeout_check as u64
+        let context = &self.context;
+        context.avm2.work_done(*context.actions_since_timeout_check)
     }
 
     /// The arguments that this activation's method got. They're only there until it starts.

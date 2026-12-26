@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
 use crate::buffer_pool::TexturePool;
+use crate::counts;
 use crate::descriptors::Descriptors;
 use crate::filters::bevel::BevelFilter;
 use crate::filters::blur::BlurFilter;
@@ -241,6 +242,7 @@ impl Filters {
         source: FilterSource,
         filter: Filter,
     ) -> CommandTarget {
+        counts::add_filter();
         let target = match filter {
             Filter::ColorMatrixFilter(filter) => Some(descriptors.filters.color_matrix.apply(
                 descriptors,

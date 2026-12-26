@@ -60,6 +60,7 @@ pub mod object;
 mod op;
 mod optimizer;
 mod parameters;
+pub mod profile;
 pub mod property;
 mod property_map;
 mod qname;
@@ -641,12 +642,27 @@ impl<'gc> Avm2<'gc> {
 
     /// Pushes an executable on the call stack
     pub fn push_call(&self, mc: &Mutation<'gc>, method: Method<'gc>) {
-        self.call_stack.borrow_mut(mc).push(method)
+        let mut stack = self.call_stack.borrow_mut(mc);
+        stack.note_time();
+        stack.push(method)
     }
 
     /// Pops an executable off the call stack
     pub fn pop_call(&self, mc: &Mutation<'gc>) {
-        self.call_stack.borrow_mut(mc).pop();
+        let mut stack = self.call_stack.borrow_mut(mc);
+        stack.note_time();
+        stack.pop();
+    }
+
+    /// Stands for how much has been done so far, by the number of calls and branches.
+    pub fn work_done(&self, actions_since_timeout_check: u32) -> u64 {
+        self.earlier_actions + u64::from(actions_since_timeout_check)
+    }
+
+    /// How many objects listen to each of the events that go to all of them, such as `enterFrame`.
+    pub fn broadcast_listeners(&self) -> impl Iterator<Item = (AvmString<'gc>, usize)> {
+        let lists = self.broadcast_list.iter();
+        lists.map(|(event, objects)| (*event, objects.len()))
     }
 
     pub fn call_stack(&self) -> GcRefLock<'gc, CallStack<'gc>> {

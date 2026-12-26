@@ -10,6 +10,7 @@ pub mod target;
 use crate::backend::RenderTargetMode;
 use crate::blend::ComplexBlend;
 use crate::buffer_pool::TexturePool;
+use crate::counts;
 use crate::filters::FilterSource;
 use crate::mesh::Mesh;
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
@@ -250,6 +251,7 @@ impl Surface {
                     });
                     let keeps_stencil = last_mask_state.unwrap_or(mask_state).count > 0;
 
+                    counts::add_pass();
                     let mut render_pass = draw_encoder.scoped_render_pass(
                         format!(
                             "Chunked draw calls {}",
@@ -279,6 +281,7 @@ impl Surface {
                         render_pass.set_pipeline(&pipeline);
                         render_pass.set_bind_group(2, background, &[]);
                         render_pass.draw(0..3, 0..1);
+                        counts::add_draw(1);
                     }
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
@@ -406,6 +409,7 @@ impl Surface {
                                 ],
                             });
 
+                    counts::add_pass();
                     let mut render_pass =
                         draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: create_debug_label!(
@@ -460,6 +464,7 @@ impl Surface {
                     );
 
                     render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+                    counts::add_draw(1);
 
                     // See `Stages::reset_scissor`.
                     if scissor.is_some() {

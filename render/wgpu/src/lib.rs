@@ -28,6 +28,7 @@ pub mod utils;
 
 mod bitmaps;
 mod context3d;
+pub mod counts;
 mod globals;
 pub mod pipeline_cache;
 mod pipelines;

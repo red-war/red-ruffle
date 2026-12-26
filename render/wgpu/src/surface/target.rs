@@ -1,5 +1,6 @@
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
+use crate::counts;
 use crate::descriptors::Descriptors;
 use crate::globals::Globals;
 use crate::utils::run_copy_pipeline;
@@ -308,6 +309,7 @@ impl CommandTarget {
         // If we aren't clearing with a color (eg a texture instead)
         // the there's no point in creating a new render pass that does nothing.
         if self.render_target_mode.color().is_some() {
+            counts::add_pass();
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: create_debug_label!("Clearing command target").as_deref(),
                 color_attachments: &[self.color_attachments()],

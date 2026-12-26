@@ -8,6 +8,7 @@
 //! needs the next one, see `Refresher`. Everything that has moved is then shown on its way.
 
 use crate::backend::WgpuRenderBackend;
+use crate::counts;
 use crate::mesh::Mesh;
 use crate::target::{RenderTarget, SwapChainTarget, TextureTarget};
 use crate::{Error, Texture};
@@ -309,10 +310,18 @@ impl<T: RenderTarget> Painter<T> {
     ) {
         let start = Instant::now();
         self.backend.submit_frame(clear, commands, cache_entries);
-        if KNOWS_DRAWING_TIME {
+        counts::add_waiting_time(self.backend.target().waiting_time());
+        let is_counted = counts::are_wanted();
+        if KNOWS_DRAWING_TIME || is_counted {
             let drawing_time = self.drawing_time.clone();
             let queue = &self.backend.descriptors().queue;
-            queue.on_submitted_work_done(move || drawing_time.add(start.elapsed()));
+            queue.on_submitted_work_done(move || {
+                let time = start.elapsed();
+                drawing_time.add(time);
+                if is_counted {
+                    counts::add_gpu_time(time);
+                }
+            });
         }
         let _ = self.pictures.send(());
         if let Some(observer) = &mut self.observer {
@@ -499,18 +508,21 @@ fn to_owned(argument: &PixelBenderShaderArgument<'_>) -> PixelBenderShaderArgume
 /// otherwise happen with the next submission, where it can take as long as drawing a whole picture.
 /// It ends with the sender of what this expects, which has to get an item for each picture.
 fn start_recycling(device: wgpu::Device, pictures: Receiver<()>) -> std::io::Result<()> {
-    // This also is when it's noticed that a picture is done.
-    const INTERVAL: Duration = if KNOWS_DRAWING_TIME {
-        Duration::from_micros(500)
-    } else {
-        Duration::from_millis(3)
-    };
+    const INTERVAL: Duration = Duration::from_millis(3);
+
+    /// The same for when it matters how long it takes to notice that a picture is done.
+    const SHORT_INTERVAL: Duration = Duration::from_micros(500);
 
     let run = move || {
         while pictures.recv().is_ok() {
             // Waiting for the processor would keep others from working with the device.
             while let Ok(wgpu::PollStatus::Poll) = device.poll(wgpu::PollType::Poll) {
-                std::thread::sleep(INTERVAL);
+                let is_measured = KNOWS_DRAWING_TIME || counts::are_wanted();
+                std::thread::sleep(if is_measured {
+                    SHORT_INTERVAL
+                } else {
+                    INTERVAL
+                });
             }
         }
     };

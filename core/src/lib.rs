@@ -64,18 +64,18 @@ pub mod external;
 pub mod i18n;
 pub mod stub;
 
-pub use avm2::{MemoSettings, MemoStatistics};
+pub use avm2::{MemoSettings, MemoStatistics, profile};
 pub use context_menu::ContextMenuItem;
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
 pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
-pub use zoom::USUAL_SCALES;
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;
 pub use swf::Color;
 pub use ttf_parser;
+pub use zoom::USUAL_SCALES;
 
 /// The newest Flash Player version known to Ruffle.
 pub const NEWEST_PLAYER_VERSION: u8 = 51;

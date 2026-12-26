@@ -11,7 +11,7 @@
 //! runs in one phase, with timeline operations executing with all phases
 //! inline in the order that clips were originally created.
 
-use crate::avm2::{Avm2, EventObject};
+use crate::avm2::{Avm2, EventObject, profile};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
 use crate::loader::LoadManager;
@@ -78,10 +78,12 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
+    profile::enter("enter frame");
     OrphanManager::enter_frame(context);
     stage.enter_frame(context);
 
     *context.frame_phase = FramePhase::Construct;
+    profile::enter("construct frame");
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.construct_frame(context);
     });
@@ -89,6 +91,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     broadcast_frame_constructed(context);
 
     *context.frame_phase = FramePhase::FrameScripts;
+    profile::enter("frame scripts");
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.run_frame_scripts(context);
     });
@@ -96,6 +99,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     run_frame_script_cleanup(context);
 
     *context.frame_phase = FramePhase::Exit;
+    profile::enter("exit frame");
     broadcast_frame_exited(context);
 
     // The correct time to run context3DCreated events seems to be here

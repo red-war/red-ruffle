@@ -277,6 +277,10 @@ impl<'gc> Timers<'gc> {
     }
 
     /// Whether there are no timers active.
+    pub fn len(&self) -> usize {
+        self.timers.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.timers.is_empty()
     }

@@ -1,4 +1,5 @@
 use crate::buffer_pool::BufferDescription;
+use crate::counts;
 use crate::descriptors::Descriptors;
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
@@ -148,6 +149,7 @@ pub fn create_texture(
 
     const MAX_PAUSE: Duration = Duration::from_secs(2);
 
+    counts::add_texture();
     let mut pause = Duration::from_millis(10);
     loop {
         let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -293,6 +295,8 @@ pub fn run_copy_pipeline(
 
     render_pass.draw(0..3, 0..1);
     drop(render_pass);
+    counts::add_pass();
+    counts::add_draw(1);
 }
 
 #[derive(Debug)]

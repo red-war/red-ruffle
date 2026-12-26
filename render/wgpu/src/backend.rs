@@ -1,6 +1,7 @@
 use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::{BufferPool, TexturePool};
 use crate::context3d::WgpuContext3D;
+use crate::counts;
 use crate::filters::FilterSource;
 use crate::mesh::{CommonGradient, Mesh, PendingDraw};
 use crate::pipeline_cache;
@@ -477,6 +478,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         if self.active_frame.has_commands() {
             self.active_frame.submit_direct(&self.descriptors);
         }
+        counts::add_upload(pixels.len());
         self.descriptors.queue.write_texture(
             target,
             pixels,
@@ -628,6 +630,47 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     pub fn descriptors(&self) -> &Arc<Descriptors> {
         &self.descriptors
+    }
+
+    /// Describes what there is for the graphics processor, with sizes in megabytes. Some of these are only
+    /// known if wgpu has its feature `counters`.
+    pub fn describe_memory(&self) -> String {
+        const LARGEST: usize = 10;
+
+        let megabytes = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+        let device = &self.descriptors.device;
+        let known = device.get_internal_counters().hal;
+        let size = |counter: &wgpu::wgt::InternalCounter| megabytes(counter.read().max(0) as u64);
+        let mut text = format!(
+            "graphics memory: textures have {:.1}, {} buffers {:.1}, {} views, {} bind groups, {} pipelines, \
+             {} encoders",
+            size(&known.texture_memory),
+            known.buffers.read(),
+            size(&known.buffer_memory),
+            known.texture_views.read(),
+            known.bind_groups.read(),
+            known.render_pipelines.read(),
+            known.command_encoders.read(),
+        );
+        if let Some(report) = device.generate_allocator_report() {
+            let mut sizes = std::collections::BTreeMap::<u64, u32>::new();
+            for allocation in &report.allocations {
+                *sizes.entry(allocation.size).or_default() += 1;
+            }
+            let mut largest: Vec<_> = sizes.into_iter().collect();
+            largest
+                .sort_unstable_by_key(|(size, count)| std::cmp::Reverse(size * u64::from(*count)));
+            let largest = largest.iter().take(LARGEST);
+            let largest = largest.map(|(size, count)| format!("{count} x {:.2}", megabytes(*size)));
+            text += &format!(
+                "; {:.1} of {:.1} in use in {} blocks, most of it by {}",
+                megabytes(report.total_allocated_bytes),
+                megabytes(report.total_reserved_bytes),
+                report.blocks.len(),
+                largest.collect::<Vec<_>>().join(", "),
+            );
+        }
+        text
     }
 
     /// Lets go of everything that is only kept because the next frames could need it. This is meant for
@@ -873,6 +916,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let texture = self.create_bitmap_texture(extent);
 
+        counts::add_upload(bitmap.data().len());
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,

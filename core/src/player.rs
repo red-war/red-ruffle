@@ -6,6 +6,7 @@ use crate::avm1::Object;
 use crate::avm1::Value;
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm2::object::EventObject as Avm2EventObject;
+use crate::avm2::profile;
 use crate::avm2::{
     Activation as Avm2Activation, Avm2, CallStack, MemoSettings, MemoStatistics, OptimizerSettings,
     SharedObjectObject,
@@ -677,10 +678,13 @@ impl Player {
         });
         self.frame_accumulator += FloatDuration::from_secs(audio_skew);
 
+        profile::enter("sockets");
         self.update_sockets();
         self.update_net_connections();
         self.update_workers();
+        profile::enter("timers");
         self.update_timers(dt);
+        profile::enter("streams");
         self.update(|context| {
             StreamManager::tick(context, dt);
         });
@@ -2238,6 +2242,7 @@ impl Player {
 
     #[instrument(level = "debug", skip_all)]
     pub fn run_frame(&mut self) {
+        profile::enter("preload");
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
@@ -2260,6 +2265,7 @@ impl Player {
         self.update(|context| {
             // TODO: Is this order correct?
             run_all_phases_avm2(context);
+            profile::enter("end of frame");
             Avm2::end_frame(context);
             Avm1::run_frame(context);
             AudioManager::update_sounds(context);
@@ -2307,6 +2313,7 @@ impl Player {
 
     #[instrument(name = "render", level = "debug", skip_all)]
     fn render_impl<const DRAW_FRAME: bool>(&mut self) {
+        profile::enter("render");
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2541,6 +2548,24 @@ impl Player {
         self.mutate_with_update_context(|context| f(&mut Inspector::new(context)))
     }
 
+    /// Describes how much the movie has to do at the moment and what for, as lines of text.
+    pub fn census(&mut self) -> String {
+        let objects = self.gc_arena.borrow().metrics().total_gc_count();
+        let debt = self.gc_arena.borrow().metrics().allocation_debt();
+        let mut text = self.inspect(|inspector| inspector.census());
+        text += &format!(
+            "memory of the movie: {objects} objects, {debt:.0} to go until the next collection\n"
+        );
+        text
+    }
+
+    /// Stands for how much the movie has done so far, by the number of its calls and branches.
+    pub fn work_done(&mut self) -> u64 {
+        self.mutate_with_update_context(|context| {
+            context.avm2.work_done(*context.actions_since_timeout_check)
+        })
+    }
+
     /// Runs the closure `f` with an `UpdateContext`.
     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
@@ -2721,6 +2746,7 @@ impl Player {
         /// In bytes.
         const MANY_TEXTURES: usize = 160 << 20;
 
+        profile::enter("garbage");
         self.new_textures += take_new_textures();
         let mut arena = self.gc_arena.borrow_mut();
         let is_sleeping = arena.collection_phase() == CollectionPhase::Sleeping;

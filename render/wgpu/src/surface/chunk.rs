@@ -1,4 +1,5 @@
 use crate::blend::{ComplexBlend, TrivialBlend};
+use crate::counts;
 use crate::pipelines::Pipelines;
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets};
 use crate::surface::mask::MaskState;
@@ -301,6 +302,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             0,
             draw_offsets.instances.clone(),
         );
+        counts::add_draw(draw_offsets.instances.len() as u32);
     }
 
     pub fn render_texture(
