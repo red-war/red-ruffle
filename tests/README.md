@@ -96,6 +96,9 @@ max_execution_duration = { secs = 15, nanos = 0 }
 # The size of the player. Defaults to the SWF's stage size.
 viewport_dimensions = { width = 100, height = 100, scale_factor = 1 }
 
+# The width of the room at each side of the viewport that the movie doesn't know about
+side_width = 0
+
 # If this test requires a renderer to run.
 # Optional will run the test without the renderer when it's unavailable
 # and will skip comparing visual outputs.

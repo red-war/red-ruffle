@@ -4,6 +4,7 @@ use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, ReferenceErrorCode, make_error_1125, make_reference_error};
 use crate::avm2::index::ArrayIndex;
+use crate::avm2::memo::Part;
 use crate::avm2::object::script_object::ScriptObjectData;
 use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::value::Value;
@@ -16,6 +17,7 @@ use ruffle_common::utils::HasPrefixField;
 use std::cell::{Ref, RefMut};
 
 /// A class instance allocator that allocates Vector objects.
+#[inline(never)] // Has it have a single address, see `Activation::watch_construction`
 pub fn vector_allocator<'gc>(
     class: ClassObject<'gc>,
     activation: &mut Activation<'_, 'gc>,
@@ -158,9 +160,7 @@ impl<'gc> VectorObject<'gc> {
             v => v,
         };
 
-        unlock!(Gc::write(mc, self.0), VectorObjectData, vector)
-            .borrow_mut()
-            .set(index, value, activation)?;
+        self.storage_mut(mc).set(index, value, activation)?;
 
         Ok(())
     }
@@ -170,6 +170,7 @@ impl<'gc> VectorObject<'gc> {
     }
 
     pub fn storage_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, VectorStorage<'gc>> {
+        self.base().note_change(Part::CONTENTS, mc);
         unlock!(Gc::write(mc, self.0), VectorObjectData, vector).borrow_mut()
     }
 }

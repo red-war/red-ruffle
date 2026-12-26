@@ -181,14 +181,18 @@ impl<'gc> ClassObject<'gc> {
                 // We pass `custom_new` the temporary vtable of the class object
                 // because we don't have the full vtable created yet. We'll
                 // set it to the true vtable in `into_finished_class`.
-                base: ScriptObjectData::custom_new(c_class, None, c_class.vtable()),
+                base: ScriptObjectData::custom_new(
+                    c_class,
+                    None,
+                    c_class.vtable(activation.context),
+                ),
                 class,
                 prototype: Lock::new(None),
                 class_scope: scope,
                 instance_scope: Lock::new(scope),
                 superclass_object,
                 applications: RefLock::new(Default::default()),
-                instance_vtable: Lock::new(c_class.vtable()),
+                instance_vtable: Lock::new(c_class.vtable(activation.context)),
             },
         ));
 
@@ -212,11 +216,10 @@ impl<'gc> ClassObject<'gc> {
         let mc = activation.gc();
         let class = self.inner_class_definition();
 
-        let vtable = VTable::new_with_interface_properties(
+        let vtable = VTable::new_for_class_object(
             class,
             self.superclass_object(),
-            Some(self.instance_scope()),
-            self.superclass_object().map(|cls| cls.instance_vtable()),
+            self.instance_scope(),
             activation.context,
         );
         // If the vtable weren't valid, creation of the `Class` would have
@@ -384,19 +387,6 @@ impl<'gc> ClassObject<'gc> {
         let method = self.init_method();
 
         if let Some(method) = method {
-            // Provide a callee object if necessary
-            let callee = if method.needs_arguments_object() {
-                Some(FunctionObject::from_method(
-                    activation.context,
-                    method,
-                    scope,
-                    Some(receiver),
-                    self.superclass_object(),
-                ))
-            } else {
-                None
-            };
-
             exec(
                 method,
                 scope,
@@ -404,7 +394,7 @@ impl<'gc> ClassObject<'gc> {
                 self.superclass_object(),
                 arguments,
                 activation,
-                callee,
+                None,
             )
         } else {
             unreachable!("Cannot instantiate a class without an init method")
@@ -627,19 +617,6 @@ impl<'gc> ClassObject<'gc> {
     ) -> Result<Value<'gc>, Error<'gc>> {
         let full_method = self.instance_vtable().get_full_method(disp_id).unwrap();
 
-        // Only create callee if the method needs it
-        let callee = if full_method.method.needs_arguments_object() {
-            Some(FunctionObject::from_method(
-                activation.context,
-                full_method.method,
-                full_method.scope(),
-                Some(receiver.into()),
-                full_method.super_class_obj,
-            ))
-        } else {
-            None
-        };
-
         exec(
             full_method.method,
             full_method.scope(),
@@ -647,7 +624,7 @@ impl<'gc> ClassObject<'gc> {
             full_method.super_class_obj,
             arguments,
             activation,
-            callee,
+            None,
         )
     }
 
@@ -705,6 +682,7 @@ impl<'gc> ClassObject<'gc> {
         arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
         if let Some(call_handler) = self.call_handler() {
+            activation.watch_conversion(self, arguments)?;
             call_handler(activation, self.into(), arguments)
         } else if arguments.len() == 1 {
             arguments
@@ -728,12 +706,19 @@ impl<'gc> ClassObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
         arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        activation.watch_construction(self, arguments)?;
+
         if let Some(custom_constructor) = self.custom_constructor() {
-            custom_constructor(activation, arguments)
+            let value = custom_constructor(activation, arguments)?;
+            if let Value::Object(object) = value {
+                activation.note_creation(object);
+            }
+            Ok(value)
         } else {
             let instance_allocator = self.instance_allocator();
 
             let instance = instance_allocator(self, activation)?;
+            activation.note_creation(instance);
 
             self.call_init(instance.into(), arguments, activation)?;
 

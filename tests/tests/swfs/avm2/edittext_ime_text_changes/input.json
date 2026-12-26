@@ -1,0 +1,23 @@
+[
+  { "type": "Wait" },
+  { "type": "MouseMove", "pos": [90, 10] },
+  { "type": "MouseDown", "pos": [90, 10], "btn": "Left" },
+  { "type": "MouseUp", "pos": [90, 10], "btn": "Left" },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "n", "cursor": [1, 1] },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "ni", "cursor": [2, 2] },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "你", "cursor": [3, 3] },
+  { "type": "Wait" },
+  { "type": "ImeCommit", "text": "你" },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "remove", "cursor": [6, 6] },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "h", "cursor": [1, 1] },
+  { "type": "Wait" },
+  { "type": "ImePreedit", "text": "hao", "cursor": [3, 3] },
+  { "type": "Wait" },
+  { "type": "ImeCommit", "text": "好" },
+  { "type": "Wait" }
+]

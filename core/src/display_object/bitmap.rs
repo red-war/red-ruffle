@@ -8,6 +8,7 @@ use crate::avm2::{
     StageObject as Avm2StageObject,
 };
 use crate::bitmap::bitmap_data::BitmapData;
+use crate::character::CompressedBitmap;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{
     BoundsMode, DisplayObjectBase, DisplayObjectPtr, DisplayObjectWeak, TDisplayObject,
@@ -19,7 +20,7 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use ruffle_render::bitmap::{BitmapFormat, PixelSnapping};
+use ruffle_render::bitmap::PixelSnapping;
 use std::cell::Cell;
 use swf::{CharacterId, Rectangle, Twips};
 
@@ -182,23 +183,11 @@ impl<'gc> Bitmap<'gc> {
     pub fn new(
         mc: &Mutation<'gc>,
         id: CharacterId,
-        bitmap: ruffle_render::bitmap::Bitmap,
+        bitmap: &CompressedBitmap,
         movie: SwfMovie<'gc>,
     ) -> Self {
-        let width = bitmap.width();
-        let height = bitmap.height();
-        let transparency = match bitmap.format() {
-            BitmapFormat::Rgba => true,
-            BitmapFormat::Rgb => false,
-            _ => unreachable!(
-                "Bitmap objects can only be constructed from RGB or RGBA source bitmaps"
-            ),
-        };
-        let pixels: Vec<_> = bitmap
-            .as_colors()
-            .map(crate::bitmap::bitmap_data::Color::from)
-            .collect();
-        let bitmap_data = BitmapData::new_with_pixels(mc, width, height, transparency, pixels);
+        let (pixels, transparency) = bitmap.decode_pixels().expect("Failed to decode bitmap");
+        let bitmap_data = BitmapData::from_picture(mc, pixels, transparency);
 
         let smoothing = true;
         Self::new_with_bitmap_data(mc, id, bitmap_data, smoothing, movie)
@@ -400,11 +389,7 @@ impl<'gc> TDisplayObject<'gc> for Bitmap<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
-        {
+        if !self.is_in_view(context) {
             // Off-screen; culled
             return;
         }

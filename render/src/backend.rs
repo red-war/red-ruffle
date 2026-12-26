@@ -643,6 +643,12 @@ pub enum Context3DCommand<'a> {
 #[derive(Clone, Debug)]
 pub struct ShapeHandle(pub Arc<dyn ShapeHandleImpl>);
 
+impl PartialEq for ShapeHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub trait ShapeHandleImpl: Any + Debug {}
 
 #[derive(Copy, Clone, Debug)]

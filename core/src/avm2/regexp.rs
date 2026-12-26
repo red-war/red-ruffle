@@ -26,9 +26,10 @@ pub struct RegExp<'gc> {
     flags: RegExpFlags,
     last_index: usize,
 
+    // Movies can have lots of these that they never use.
     #[collect(require_static)]
-    cached_regex: Option<Result<regress::Regex, ()>>,
-    cached_text: Option<CachedText<'gc>>,
+    cached_regex: Option<Result<Box<regress::Regex>, ()>>,
+    cached_text: Option<Box<CachedText<'gc>>>,
 }
 
 impl Clone for RegExp<'_> {
@@ -108,7 +109,7 @@ impl<'gc> RegExp<'gc> {
                     unicode_sets: false,
                 },
             );
-            self.cached_regex = Some(re.map_err(drop));
+            self.cached_regex = Some(re.map(Box::new).map_err(drop));
         }
 
         let regex = match self.cached_regex.as_mut() {
@@ -122,7 +123,7 @@ impl<'gc> RegExp<'gc> {
             .as_ref()
             .is_some_and(|cached| AvmString::ptr_eq(&cached.text, &text));
         if !cached {
-            self.cached_text = Some(CachedText::new(text));
+            self.cached_text = Some(Box::new(CachedText::new(text)));
         }
         let text = self.cached_text.as_mut().unwrap();
 

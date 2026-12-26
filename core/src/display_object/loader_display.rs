@@ -99,6 +99,9 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         let skip_frame = self.base().should_skip_next_enter_frame();
         for child in self.iter_render_list() {
+            if child.base().enter_frame_idle() {
+                continue;
+            }
             // See MovieClip::enter_frame for an explanation of this.
             if skip_frame {
                 child.base().set_skip_next_enter_frame(true);
@@ -106,11 +109,20 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
             child.enter_frame(context);
         }
         self.base().set_skip_next_enter_frame(false);
+
+        if self
+            .iter_render_list()
+            .all(|child| child.base().enter_frame_idle())
+        {
+            self.base().set_enter_frame_idle();
+        }
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
-            child.construct_frame(context);
+            if !child.base().construction_idle() {
+                child.construct_frame(context);
+            }
         }
     }
 

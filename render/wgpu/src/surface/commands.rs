@@ -1,17 +1,20 @@
 use crate::backend::RenderTargetMode;
 use crate::blend::BlendType;
-use crate::blend::TrivialBlend;
+use crate::blend::{ComplexBlend, TrivialBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
+use crate::surface::bounds::{Bounds, MaskBounds, bounds_of, needs_whole_surface};
+use crate::surface::buffers::{ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
-use crate::surface::mask::{MaskMode, MaskState};
+use crate::surface::mask::{MaskMode, MaskState, MaskType, PendingMask};
+use crate::surface::merging::merge_blends;
+use crate::surface::stages::Stages;
 use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::lines::{emulate_line, emulate_line_rect};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
@@ -29,7 +32,7 @@ pub enum LayerRef<'a> {
 }
 
 /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
-/// Every complex blend will be its own item, but every other draw will be chunked together
+/// Blends that involve a layer or a shader will be their own item, but every other draw will be chunked together
 #[expect(clippy::too_many_arguments)]
 pub fn chunk_blends<'encoder, 'global: 'encoder>(
     commands: CommandList,
@@ -39,9 +42,9 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
     meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
-    width: u32,
-    height: u32,
-    nearest_layer: LayerRef,
+    target: &'encoder CommandTarget,
+    origin: (i32, i32),
+    nearest_layer: LayerRef<'encoder>,
     texture_pool: &'encoder mut TexturePool,
 ) -> Vec<Chunk> {
     WgpuCommandHandler::new(
@@ -51,8 +54,8 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         draw_encoder,
         meshes,
         quality,
-        width,
-        height,
+        target,
+        origin,
         nearest_layer,
         texture_pool,
     )
@@ -62,8 +65,8 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
 struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     descriptors: &'encoder Descriptors,
     quality: StageQuality,
-    width: u32,
-    height: u32,
+    target: &'encoder CommandTarget,
+    origin: (i32, i32),
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
@@ -73,10 +76,30 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     emulate_lines: bool,
 
     result: Vec<Chunk>,
-    current: Vec<DrawCommand>,
-    chunk_buffer_builder: ChunkBufferBuilder,
-    needs_stencil: bool,
+    stages: Stages,
     mask_state: MaskState,
+    mask_bounds: MaskBounds,
+
+    /// The types of the masks in use, from the outermost to the innermost.
+    mask_types: Vec<MaskType>,
+
+    /// Set from the start of a mask until it turns out what type to use for it.
+    pending_mask: Option<PendingMask>,
+
+    /// The rectangular masks in use, each limited to those around it.
+    scissors: Vec<PixelRegion>,
+
+    /// Whether the commands are clearing a rectangular mask, which there's no need for.
+    skips_draws: bool,
+}
+
+/// The contents of a blend.
+struct BlendSource<'a> {
+    texture: PoolOrArcTexture,
+    sampler: &'a wgpu::Sampler,
+
+    /// Puts a square with a size of 1 to where the texture belongs on the surface.
+    transform: Transform,
 }
 
 impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
@@ -88,12 +111,17 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
-        width: u32,
-        height: u32,
+        target: &'encoder CommandTarget,
+        origin: (i32, i32),
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
     ) -> Self {
-        let chunk_buffer_builder = ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits);
+        let stages = Stages::new(
+            chunk_buffers,
+            &descriptors.limits,
+            target.width(),
+            target.height(),
+        );
 
         // DirectX does support drawing lines, but it's very inconsistent.
         // With MSAA, lines have 1.4px thickness, which makes them too thick.
@@ -103,8 +131,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         Self {
             descriptors,
             quality,
-            width,
-            height,
+            target,
+            origin,
             nearest_layer,
             meshes,
             staging_belt,
@@ -114,112 +142,221 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             emulate_lines,
 
             result: vec![],
-            current: vec![],
-            chunk_buffer_builder,
-            needs_stencil: false,
+            stages,
             mask_state: MaskState::empty(),
+            mask_bounds: MaskBounds::default(),
+            mask_types: vec![],
+            pending_mask: None,
+            scissors: vec![],
+            skips_draws: false,
         }
     }
 
     /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
-    /// Every complex blend will be its own item, but every other draw will be chunked together
+    /// Blends that involve a layer or a shader will be their own item, but every other draw will be chunked together
     fn chunk_blends(&mut self, commands: CommandList) -> Vec<Chunk> {
-        commands.execute(self);
+        merge_blends(commands).execute(self);
+        self.finish_stages();
+        mem::take(&mut self.result)
+    }
 
-        let current = mem::take(&mut self.current);
-        let mut result = mem::take(&mut self.result);
-        let needs_stencil = mem::take(&mut self.needs_stencil);
-        let chunk_buffer_builder = mem::replace(
-            &mut self.chunk_buffer_builder,
-            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+    /// Puts everything so far in order, so that nothing that follows can be drawn before it.
+    fn finish_stages(&mut self) {
+        let stages = Stages::new(
+            self.chunk_buffers,
+            &self.descriptors.limits,
+            self.target.width(),
+            self.target.height(),
         );
-
-        if !current.is_empty() {
-            result.push(Chunk::Draw {
-                chunk: current,
-                needs_stencil,
-                chunk_buffer_builder,
-            });
-        }
-
-        result
+        let stages = mem::replace(&mut self.stages, stages);
+        self.result.extend(stages.finish());
     }
 
-    fn push_command(&mut self, command: DrawCommand) {
-        if let Some(existing) = self.current.last_mut()
-            && existing.try_merge(&command)
-        {
+    fn push_mask_state(&mut self) {
+        let stage = self.stages.last();
+        self.stages.push_mask_state(stage, self.mask_state);
+    }
+
+    /// Has to be called ahead of anything that rules out that the pending mask is a rectangle.
+    fn use_stencil_for_pending_mask(&mut self) {
+        let Some(mask) = self.pending_mask.take() else {
             return;
+        };
+        self.mask_state.push_mask();
+        self.push_mask_state();
+        if let PendingMask::Rectangle(color, matrix) = mask {
+            self.draw_rect_on_surface(color, matrix);
         }
-        self.current.push(command);
     }
 
-    fn add_to_current(
+    fn is_drawing_mask(&self) -> bool {
+        self.pending_mask.is_some()
+            || self.skips_draws
+            || matches!(
+                self.mask_state.mode,
+                MaskMode::DrawMaskStencil | MaskMode::ClearMaskStencil
+            )
+    }
+
+    /// Draws something that is part of a mask, where all that matters is its shape.
+    fn draw_mask(&mut self, mut commands: CommandList) {
+        // Masks can't have masks themselves.
+        let mut nested_masks = 0;
+        commands.commands.retain(|command| match command {
+            Command::PushMask | Command::DeactivateMask => {
+                nested_masks += 1;
+                false
+            }
+            Command::ActivateMask | Command::PopMask => {
+                nested_masks -= 1;
+                false
+            }
+            _ => nested_masks == 0,
+        });
+        commands.execute(self);
+    }
+
+    /// Masks in the stencil have to be drawn, used and cleared in this order. So as long as there
+    /// is one, all draws go to the last stage.
+    fn has_mask(&self) -> bool {
+        self.mask_state.mode != MaskMode::NoMask
+    }
+
+    /// From the coordinates of the commands to those of the surface.
+    fn place(&self, matrix: &mut Matrix) {
+        matrix.tx -= Twips::from_pixels_i32(self.origin.0);
+        matrix.ty -= Twips::from_pixels_i32(self.origin.1);
+    }
+
+    /// The part of the given bounds that can be seen, or `None` if there isn't any.
+    fn visible(&mut self, bounds: Bounds) -> Option<Bounds> {
+        let surface = Bounds::of_size(self.target.width() as f32, self.target.height() as f32);
+        let visible = bounds
+            .intersection(surface)
+            .intersection(self.mask_bounds.visible());
+        if visible.is_empty() {
+            return None;
+        }
+        self.mask_bounds.draw(visible);
+        Some(visible)
+    }
+
+    /// Where to draw something with the given bounds, or `None` if it can't be seen.
+    fn stage_for(&mut self, bounds: Bounds) -> Option<usize> {
+        if self.skips_draws {
+            return None;
+        }
+        self.use_stencil_for_pending_mask();
+        let bounds = self.visible(bounds)?;
+        Some(self.stages.stage_for_draw(bounds, self.has_mask()))
+    }
+
+    fn add_to_stage(
         &mut self,
+        stage: usize,
         transform: &Transform,
         instance: &mut Option<u32>,
         vertices: DrawVertices,
         command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
     ) {
+        let builder = self.stages.buffer_builder(stage);
         let result = match *instance {
             Some(existing) => Ok(existing),
-            None => self.chunk_buffer_builder.add_transform(transform),
+            None => builder.add_transform(transform),
         };
         let result = match result {
             Ok(new_instance) => {
                 *instance = Some(new_instance);
-                self.chunk_buffer_builder
-                    .add_draw(&self.descriptors.quad, new_instance, vertices)
+                builder.add_draw(&self.descriptors.quad, new_instance, vertices)
             }
             Err(e) => Err((e, vertices)),
         };
 
         match result {
             Ok(offsets) => {
-                self.push_command(command_builder(offsets));
+                let scissor = self.scissors.last().copied();
+                self.stages
+                    .push_draw(stage, command_builder(offsets), scissor);
             }
             Err((_, vertices)) => {
-                self.result.push(Chunk::Draw {
-                    chunk: mem::take(&mut self.current),
-                    needs_stencil: self.needs_stencil,
-                    chunk_buffer_builder: mem::replace(
-                        &mut self.chunk_buffer_builder,
-                        ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
-                    ),
-                });
+                self.stages.start_chunk(stage, self.chunk_buffers);
                 // The transform may already have been written to the old builder, but it's not valid
                 // in the new one - so we must write it again.
-                let new_instance = self
-                    .chunk_buffer_builder
+                let builder = self.stages.buffer_builder(stage);
+                let new_instance = builder
                     .add_transform(transform)
                     .expect("Buffer must be able to fit a new transform, it was just emptied");
                 *instance = Some(new_instance);
-                let offsets = self
-                    .chunk_buffer_builder
+                let offsets = builder
                     .add_draw(&self.descriptors.quad, new_instance, vertices)
                     .expect("Buffer must be able to fit a new thing, it was just emptied");
-                self.push_command(command_builder(offsets));
+                let scissor = self.scissors.last().copied();
+                self.stages
+                    .push_draw(stage, command_builder(offsets), scissor);
             }
         }
     }
-}
 
-impl CommandHandler for WgpuCommandHandler<'_, '_> {
-    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
+    /// The same as `draw_rect`, except that the matrix is in the coordinates of the surface.
+    fn draw_rect_on_surface(&mut self, color: Color, matrix: Matrix) {
+        let Some(stage) = self.stage_for(Bounds::UNIT.multiplied(&matrix)) else {
+            return;
+        };
+        self.add_to_stage(
+            stage,
+            &Transform {
+                matrix,
+                tz: 0.0,
+                color_transform: ColorTransform::multiply_from(color),
+                perspective_projection: None,
+            },
+            &mut None,
+            DrawVertices::PosColorQuad,
+            |draw_offsets| DrawCommand::DrawColor { draw_offsets },
+        );
+    }
+
+    /// The pixels that a bitmap is drawn to. Unlike shapes, these don't have lines that could go beyond
+    /// their edges, so those next to each other don't overlap.
+    fn bounds_of_bitmap(&self, transform: &Transform) -> Bounds {
+        /// For how exact the graphics processor is.
+        const TOLERANCE: f32 = 0.01;
+
+        if transform.tz != 0.0 || transform.perspective_projection.is_some() {
+            return Bounds::EVERYTHING;
+        }
+        let bounds = Bounds::UNIT.multiplied_exactly(&transform.matrix);
+        // A pixel is only covered if its center is. With multisampling, any part of it will do.
+        let rest = if self.target.sample_count() == 1 {
+            0.5
+        } else {
+            0.0
+        };
+        Bounds {
+            x_min: (bounds.x_min - TOLERANCE + rest).floor(),
+            y_min: (bounds.y_min - TOLERANCE + rest).floor(),
+            x_max: (bounds.x_max + TOLERANCE - rest).ceil(),
+            y_max: (bounds.y_max + TOLERANCE - rest).ceil(),
+        }
+    }
+
+    /// Draws to a new texture that covers at least the given part of this surface.
+    fn draw_to_texture(
+        &mut self,
+        commands: CommandList,
+        bounds: Bounds,
+        nearest_layer: LayerRef<'_>,
+        clear_color: wgpu::Color,
+    ) -> BlendSource<'encoder> {
+        let (x, width) = texture_extent(bounds.x_min, bounds.x_max, self.target.width());
+        let (y, height) = texture_extent(bounds.y_min, bounds.y_max, self.target.height());
         let surface = Surface::new(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            width,
+            height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
-        let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
-            LayerRef::Current
-        } else {
-            self.nearest_layer
-        };
-        let blend_type = BlendType::from(blend_mode);
-        let clear_color = blend_type.default_color();
         let target = surface.draw_commands(
             RenderTargetMode::FreshWithColor(clear_color),
             self.descriptors,
@@ -228,102 +365,86 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.staging_belt,
             self.chunk_buffers,
             self.draw_encoder,
-            target_layer,
+            nearest_layer,
             self.texture_pool,
+            (self.origin.0 + x, self.origin.1 + y),
         );
         target.ensure_cleared(self.draw_encoder);
-
-        // We currently do not support shader blends in masks. In order not to
-        // break other parts of the scene, we just fall back to a normal blend.
-        //
-        // TODO Add support for shader blends in masks.
-        let is_shader_blend_in_mask =
-            self.mask_state.count > 0 && matches!(blend_type, BlendType::Shader(_));
-        let blend_type = if is_shader_blend_in_mask {
-            BlendType::Trivial(TrivialBlend::Normal)
-        } else {
-            blend_type
-        };
-
-        match blend_type {
-            BlendType::Trivial(blend_mode) => {
-                let transform = Transform {
-                    matrix: Matrix::scale(target.width() as f32, target.height() as f32),
-                    tz: 0.0,
-                    color_transform: Default::default(),
-                    perspective_projection: None,
-                };
-                let texture = target.take_color_texture();
-                let bind_group =
-                    self.descriptors
-                        .device
-                        .create_bind_group(&wgpu::BindGroupDescriptor {
-                            layout: &self.descriptors.bind_layouts.bitmap,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(texture.view()),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(
-                                        self.descriptors.bitmap_samplers.get_sampler(false, false),
-                                    ),
-                                },
-                            ],
-                            label: None,
-                        });
-                self.add_to_current(
-                    &transform,
-                    &mut None,
-                    DrawVertices::PosUvQuad,
-                    |draw_offsets| DrawCommand::RenderTexture {
-                        _texture: Some(texture),
-                        binds: bind_group,
-                        draw_offsets,
-                        blend_mode,
-                        render_stage3d: false,
-                    },
-                );
-            }
-            blend_type => {
-                if !self.current.is_empty() {
-                    self.result.push(Chunk::Draw {
-                        chunk: mem::take(&mut self.current),
-                        needs_stencil: self.needs_stencil,
-                        chunk_buffer_builder: mem::replace(
-                            &mut self.chunk_buffer_builder,
-                            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
-                        ),
-                    });
-                }
-                let chunk_blend_mode = match blend_type {
-                    BlendType::Complex(complex) => ChunkBlendMode::Complex(complex),
-                    BlendType::Shader(shader) => ChunkBlendMode::Shader(shader),
-                    _ => unreachable!(),
-                };
-                self.result.push(Chunk::Blend {
-                    texture: target.take_color_texture(),
-                    blend_mode: chunk_blend_mode,
-                    needs_stencil: self.mask_state.count > 0,
-                });
-                self.needs_stencil = self.mask_state.count > 0;
-            }
+        BlendSource {
+            texture: target.take_color_texture(),
+            sampler: self.descriptors.bitmap_samplers.get_sampler(false, false),
+            transform: Transform {
+                matrix: Matrix {
+                    tx: Twips::from_pixels_i32(x),
+                    ty: Twips::from_pixels_i32(y),
+                    ..Matrix::scale(width as f32, height as f32)
+                },
+                ..Default::default()
+            },
         }
     }
 
-    fn render_bitmap(
+    /// The bitmap, if there is nothing else in a blend and its shader can deal with that directly.
+    ///
+    /// Drawing it to a texture of its own first is expensive, above all for the graphics processors
+    /// of phones.
+    fn bitmap_to_blend(
+        &self,
+        commands: &CommandList,
+        blend_type: &BlendType,
+    ) -> Option<BlendSource<'encoder>> {
+        let [
+            Command::RenderBitmap {
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping,
+                region,
+            },
+        ] = commands.commands.as_slice()
+        else {
+            return None;
+        };
+        let texture = as_texture(bitmap);
+        let size = texture.texture.size();
+        if !matches!(blend_type, BlendType::Complex(_))
+            || blend_type.uses_layer()
+            || *region != PixelRegion::for_whole_size(size.width, size.height)
+        {
+            return None;
+        }
+
+        let mut transform = transform.clone();
+        self.place(&mut transform.matrix);
+        pixel_snapping.apply(&mut transform.matrix);
+        transform.matrix *= Matrix::scale(size.width as f32, size.height as f32);
+        Some(BlendSource {
+            texture: PoolOrArcTexture::Manual((texture.texture.clone(), texture.view.clone())),
+            sampler: self
+                .descriptors
+                .bitmap_samplers
+                .get_sampler(false, *smoothing),
+            transform,
+        })
+    }
+
+    fn draw_bitmap(
         &mut self,
         bitmap: BitmapHandle,
         mut transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
         region: PixelRegion,
+        blend_mode: TrivialBlend,
     ) {
         let texture = as_texture(&bitmap);
 
+        self.place(&mut transform.matrix);
         pixel_snapping.apply(&mut transform.matrix);
         transform.matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
+        let Some(stage) = self.stage_for(self.bounds_of_bitmap(&transform)) else {
+            return;
+        };
 
         let binds = texture.bind_group(
             false,
@@ -341,7 +462,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             ))),
             binds: binds.bind_group.clone(),
             draw_offsets,
-            blend_mode: TrivialBlend::Normal,
+            blend_mode,
             render_stage3d: false,
         };
 
@@ -354,7 +475,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             && region.height() == texture_height
         {
             // Special case "full texture" so that we can merge subsequent draw calls
-            self.add_to_current(
+            self.add_to_stage(
+                stage,
                 &transform,
                 &mut None,
                 DrawVertices::PosUvQuad,
@@ -373,7 +495,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
                 PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
             ];
-            self.add_to_current(
+            self.add_to_stage(
+                stage,
                 &transform,
                 &mut None,
                 DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
@@ -381,8 +504,234 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             );
         };
     }
+}
+
+/// The start and size of a texture for the given range, which lies within the surface.
+///
+/// There can be many blends, whose bounds change all the time. So that they can use the textures of
+/// earlier ones, this only returns a small number of different sizes.
+fn texture_extent(min: f32, max: f32, surface_size: u32) -> (i32, u32) {
+    const MIN_SIZE: u32 = 64;
+
+    let start = min.floor() as u32;
+    let size = (max.ceil() as u32 - start)
+        .max(MIN_SIZE)
+        .next_power_of_two();
+    if size < surface_size {
+        (start as i32, size)
+    } else {
+        (0, surface_size)
+    }
+}
+
+impl CommandHandler for WgpuCommandHandler<'_, '_> {
+    fn blend(&mut self, mut commands: CommandList, blend_mode: RenderBlendMode) {
+        if self.is_drawing_mask() {
+            self.draw_mask(commands);
+            return;
+        }
+
+        let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
+            LayerRef::Current
+        } else {
+            self.nearest_layer
+        };
+        let needs_whole_surface = needs_whole_surface(&blend_mode);
+        let blend_type = BlendType::from(blend_mode);
+        let bitmap = self.bitmap_to_blend(&commands, &blend_type);
+        let bounds = if let Some(bitmap) = &bitmap {
+            self.bounds_of_bitmap(&bitmap.transform)
+        } else if needs_whole_surface {
+            Bounds::EVERYTHING
+        } else {
+            let mut bounds = bounds_of(&commands);
+            bounds.x_min -= self.origin.0 as f32;
+            bounds.x_max -= self.origin.0 as f32;
+            bounds.y_min -= self.origin.1 as f32;
+            bounds.y_max -= self.origin.1 as f32;
+            bounds
+        };
+        let Some(bounds) = self.visible(bounds) else {
+            return;
+        };
+
+        // We currently do not support shader blends in masks. In order not to
+        // break other parts of the scene, we just fall back to a normal blend.
+        //
+        // TODO Add support for shader blends in masks.
+        let is_shader_blend_in_mask =
+            !self.mask_types.is_empty() && matches!(blend_type, BlendType::Shader(_));
+        let blend_type = match blend_type {
+            _ if is_shader_blend_in_mask => BlendType::Trivial(TrivialBlend::Normal),
+            BlendType::Complex(ComplexBlend::Multiply) if self.target.is_opaque() => {
+                BlendType::Trivial(TrivialBlend::MultiplyOpaque)
+            }
+            blend_type => blend_type,
+        };
+
+        // A single bitmap doesn't overlap with itself, so there's no need to draw it separately.
+        if let BlendType::Trivial(blend_mode) = blend_type
+            && let [Command::RenderBitmap { .. }] = commands.commands.as_slice()
+            && let Some(Command::RenderBitmap {
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping,
+                region,
+            }) = commands.commands.pop()
+        {
+            self.draw_bitmap(
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping,
+                region,
+                blend_mode,
+            );
+            return;
+        }
+
+        // With an opaque background, some of them turn into simpler ones.
+        let bitmap = bitmap.filter(|_| matches!(blend_type, BlendType::Complex(_)));
+        let source = match bitmap {
+            Some(source) => source,
+            None => {
+                self.draw_to_texture(commands, bounds, target_layer, blend_type.default_color())
+            }
+        };
+
+        match blend_type {
+            BlendType::Trivial(blend_mode) => {
+                let bind_group =
+                    self.descriptors
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            layout: &self.descriptors.bind_layouts.bitmap,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        source.texture.view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Sampler(source.sampler),
+                                },
+                            ],
+                            label: None,
+                        });
+                let stage = self.stages.stage_for_draw(bounds, self.has_mask());
+                self.add_to_stage(
+                    stage,
+                    &source.transform,
+                    &mut None,
+                    DrawVertices::PosUvQuad,
+                    |draw_offsets| DrawCommand::RenderTexture {
+                        _texture: Some(source.texture),
+                        binds: bind_group,
+                        draw_offsets,
+                        blend_mode,
+                        render_stage3d: false,
+                    },
+                );
+            }
+            BlendType::Complex(blend_mode) if !blend_type.uses_layer() => {
+                let blend_buffer = self
+                    .target
+                    .blend_buffer(self.descriptors, self.texture_pool);
+                let bind_group =
+                    self.descriptors
+                        .device
+                        .create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: create_debug_label!("Complex blend binds {:?}", blend_mode)
+                                .as_deref(),
+                            layout: &self.descriptors.bind_layouts.blend,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        blend_buffer.view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        source.texture.view(),
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(source.sampler),
+                                },
+                            ],
+                        });
+
+                let mut region = PixelRegion::encompassing_pixels(
+                    (bounds.x_min.floor() as u32, bounds.y_min.floor() as u32),
+                    (bounds.x_max.ceil() as u32, bounds.y_max.ceil() as u32),
+                );
+                region.clamp(self.target.width(), self.target.height());
+                let has_mask = self.has_mask();
+                let stage = self
+                    .stages
+                    .stage_for_blend(self.chunk_buffers, region, has_mask);
+                if has_mask {
+                    self.push_mask_state();
+                }
+                self.add_to_stage(
+                    stage,
+                    &source.transform,
+                    &mut None,
+                    DrawVertices::PosQuad,
+                    |draw_offsets| DrawCommand::Blend {
+                        _texture: source.texture,
+                        binds: bind_group,
+                        blend_mode,
+                        draw_offsets,
+                    },
+                );
+            }
+            blend_type => {
+                self.finish_stages();
+                let chunk_blend_mode = match blend_type {
+                    BlendType::Complex(complex) => ChunkBlendMode::Complex(complex),
+                    BlendType::Shader(shader) => ChunkBlendMode::Shader(shader),
+                    _ => unreachable!(),
+                };
+                self.result.push(Chunk::Blend {
+                    texture: source.texture,
+                    blend_mode: chunk_blend_mode,
+                    needs_stencil: self.has_mask(),
+                    scissor: self.scissors.last().copied(),
+                });
+                if self.has_mask() {
+                    self.push_mask_state();
+                }
+            }
+        }
+    }
+
+    fn render_bitmap(
+        &mut self,
+        bitmap: BitmapHandle,
+        transform: Transform,
+        smoothing: bool,
+        pixel_snapping: PixelSnapping,
+        region: PixelRegion,
+    ) {
+        self.draw_bitmap(
+            bitmap,
+            transform,
+            smoothing,
+            pixel_snapping,
+            region,
+            TrivialBlend::Normal,
+        );
+    }
 
     fn render_stage3d(&mut self, bitmap: BitmapHandle, mut transform: Transform) {
+        self.place(&mut transform.matrix);
         {
             let texture = as_texture(&bitmap);
             transform.matrix *= Matrix::scale(
@@ -390,6 +739,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 texture.texture.height() as f32,
             );
         }
+        let Some(stage) = self.stage_for(Bounds::UNIT.transformed(&transform)) else {
+            return;
+        };
         let texture = as_texture(&bitmap);
 
         let binds = texture.bind_group(
@@ -400,7 +752,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             bitmap.clone(),
             &self.descriptors.bitmap_samplers,
         );
-        self.add_to_current(
+        self.add_to_stage(
+            stage,
             &transform,
             &mut None,
             DrawVertices::PosUvQuad,
@@ -417,8 +770,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         );
     }
 
-    fn render_shape(&mut self, shape: ShapeHandle, transform: Transform) {
+    fn render_shape(&mut self, shape: ShapeHandle, mut transform: Transform) {
+        self.place(&mut transform.matrix);
         let mesh = as_mesh(&shape);
+        let Some(stage) = self.stage_for(mesh.bounds.transformed(&transform)) else {
+            return;
+        };
         let mut instance = None;
         for draw in &mesh.draws {
             let indices = if self.mask_state.mode != MaskMode::DrawMaskStencil
@@ -441,12 +798,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             };
             match &draw.draw_type {
                 DrawType::Color => {
-                    self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                    self.add_to_stage(stage, &transform, &mut instance, vertices, |draw_offsets| {
                         DrawCommand::DrawColor { draw_offsets }
                     });
                 }
                 DrawType::Gradient { bind_group } => {
-                    self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                    self.add_to_stage(stage, &transform, &mut instance, vertices, |draw_offsets| {
                         DrawCommand::RenderGradient {
                             bind_group: bind_group.clone(),
                             draw_offsets,
@@ -454,7 +811,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     });
                 }
                 DrawType::Bitmap { binds } => {
-                    self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                    self.add_to_stage(stage, &transform, &mut instance, vertices, |draw_offsets| {
                         DrawCommand::RenderTexture {
                             _texture: None,
                             binds: binds.bind_group.clone(),
@@ -468,18 +825,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         }
     }
 
-    fn draw_rect(&mut self, color: Color, matrix: Matrix) {
-        self.add_to_current(
-            &Transform {
-                matrix,
-                tz: 0.0,
-                color_transform: ColorTransform::multiply_from(color),
-                perspective_projection: None,
-            },
-            &mut None,
-            DrawVertices::PosColorQuad,
-            |draw_offsets| DrawCommand::DrawColor { draw_offsets },
-        );
+    fn draw_rect(&mut self, color: Color, mut matrix: Matrix) {
+        self.place(&mut matrix);
+        if let Some(PendingMask::Empty) = self.pending_mask
+            && matrix.b == 0.0
+            && matrix.c == 0.0
+        {
+            self.pending_mask = Some(PendingMask::Rectangle(color, matrix));
+        } else {
+            self.draw_rect_on_surface(color, matrix);
+        }
     }
 
     fn draw_line(&mut self, color: Color, mut matrix: Matrix) {
@@ -488,9 +843,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             emulate_line(&mut cl, color, matrix);
             cl.execute(self);
         } else {
+            self.place(&mut matrix);
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
-            self.add_to_current(
+            let Some(stage) = self.stage_for(Bounds::UNIT.multiplied(&matrix)) else {
+                return;
+            };
+            self.add_to_stage(
+                stage,
                 &Transform {
                     matrix,
                     tz: 0.0,
@@ -510,9 +870,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             emulate_line_rect(&mut cl, color, matrix);
             cl.execute(self);
         } else {
+            self.place(&mut matrix);
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
-            self.add_to_current(
+            let Some(stage) = self.stage_for(Bounds::UNIT.multiplied(&matrix)) else {
+                return;
+            };
+            self.add_to_stage(
+                stage,
                 &Transform {
                     matrix,
                     tz: 0.0,
@@ -527,66 +892,82 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn push_mask(&mut self) {
-        self.needs_stencil = true;
-        self.mask_state.push_mask();
-        self.push_command(DrawCommand::SetMask(self.mask_state));
+        self.pending_mask = Some(PendingMask::Empty);
+        self.mask_bounds.push();
     }
 
     fn activate_mask(&mut self) {
-        self.needs_stencil = true;
-        self.mask_state.activate_mask();
-        self.push_command(DrawCommand::SetMask(self.mask_state));
+        let mask_type = if let Some(mask) = self.pending_mask.take() {
+            // If the mask is empty, there's nothing to see through it.
+            let bounds = match mask {
+                PendingMask::Empty => Bounds::of_size(0.0, 0.0),
+                PendingMask::Rectangle(_, matrix) => Bounds::UNIT.multiplied_exactly(&matrix),
+            };
+            self.mask_bounds.draw(bounds);
+            let outer = self.scissors.last().copied().unwrap_or_else(|| {
+                PixelRegion::for_whole_size(self.target.width(), self.target.height())
+            });
+            self.scissors.push(bounds.covered_pixels(outer));
+            MaskType::Scissor
+        } else {
+            self.mask_state.activate_mask();
+            self.push_mask_state();
+            MaskType::Stencil
+        };
+        self.mask_types.push(mask_type);
+        self.mask_bounds.activate();
     }
 
     fn deactivate_mask(&mut self) {
-        self.needs_stencil = true;
-        self.mask_state.deactivate_mask();
-        self.push_command(DrawCommand::SetMask(self.mask_state));
+        if let Some(MaskType::Scissor) = self.mask_types.last() {
+            self.scissors.pop();
+            self.skips_draws = true;
+        } else {
+            self.mask_state.deactivate_mask();
+            self.push_mask_state();
+        }
+        self.mask_bounds.deactivate();
     }
 
     fn pop_mask(&mut self) {
-        self.needs_stencil = true;
-        self.mask_state.pop_mask();
-        self.push_command(DrawCommand::SetMask(self.mask_state));
+        if let Some(MaskType::Scissor) = self.mask_types.pop() {
+            self.skips_draws = false;
+        } else {
+            self.mask_state.pop_mask();
+            self.push_mask_state();
+        }
+        self.mask_bounds.pop();
     }
 
     fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
-        let surface = Surface::new(
-            self.descriptors,
-            self.quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+        if self.is_drawing_mask() {
+            self.draw_mask(maskee_commands);
+            return;
+        }
 
-        let maskee = surface.draw_commands(
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            self.descriptors,
-            self.meshes,
+        let mut bounds = bounds_of(&maskee_commands).intersection(bounds_of(&mask_commands));
+        bounds.x_min -= self.origin.0 as f32;
+        bounds.x_max -= self.origin.0 as f32;
+        bounds.y_min -= self.origin.1 as f32;
+        bounds.y_max -= self.origin.1 as f32;
+        let Some(bounds) = self.visible(bounds) else {
+            return;
+        };
+
+        let maskee = self.draw_to_texture(
             maskee_commands,
-            self.staging_belt,
-            self.chunk_buffers,
-            self.draw_encoder,
+            bounds,
             LayerRef::None,
-            self.texture_pool,
+            wgpu::Color::TRANSPARENT,
         );
-        maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
-        let maskee = maskee.take_color_texture();
-
-        let mask = surface.draw_commands(
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            self.descriptors,
-            self.meshes,
+        let mask = self.draw_to_texture(
             mask_commands,
-            self.staging_belt,
-            self.chunk_buffers,
-            self.draw_encoder,
+            bounds,
             LayerRef::None,
-            self.texture_pool,
+            wgpu::Color::TRANSPARENT,
         );
-        mask.ensure_cleared(self.draw_encoder);
-        let mask = mask.take_color_texture();
+        let transform = maskee.transform;
+        let (maskee, mask) = (maskee.texture, mask.texture);
 
         let binds = self
             .descriptors
@@ -612,13 +993,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 label: None,
             });
 
-        self.add_to_current(
-            &Transform {
-                matrix,
-                tz: 0.0,
-                color_transform: Default::default(),
-                perspective_projection: None,
-            },
+        let stage = self.stages.stage_for_draw(bounds, self.has_mask());
+        self.add_to_stage(
+            stage,
+            &transform,
             &mut None,
             DrawVertices::PosQuad,
             |draw_offsets| DrawCommand::RenderAlphaMask {

@@ -145,6 +145,27 @@ pub fn print_with_radix<'gc>(
     let sign = number.signum();
     number = number.abs();
 
+    // The same as below, but faster
+    if radix.is_power_of_two() && number == f64::from(number as u32) {
+        const DIGITS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+        let mut rest = number as u32;
+        let mut digits = [0; 33];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = DIGITS[rest as usize % radix];
+            rest >>= radix.trailing_zeros();
+            if rest == 0 {
+                break;
+            }
+        }
+        if sign < 0.0 {
+            start -= 1;
+            digits[start] = b'-';
+        }
+        return Ok(AvmString::new_ascii(activation.gc(), &digits[start..]));
+    }
+
     loop {
         let digit = number % radix as f64;
         number /= radix as f64;

@@ -3,6 +3,7 @@ use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::multiname::Multiname;
 use crate::avm2::namespace::Namespace;
 use crate::avm2::script::Script;
+use crate::avm2::search::Search;
 use crate::string::AvmAtom;
 
 use gc_arena::{Collect, Gc};
@@ -189,6 +190,11 @@ pub enum Op<'gc> {
     HasNext2 {
         object_register: u32,
         index_register: u32,
+    },
+    /// Like `HasNext2`, but may leave out elements that the loop doesn't do
+    /// anything with.
+    HasNext2Where {
+        search: Gc<'gc, Search<'gc>>,
     },
     IfFalse {
         offset: usize,

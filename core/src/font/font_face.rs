@@ -1,10 +1,12 @@
 use crate::drawing::Drawing;
 use crate::font::{FontMetrics, Glyph};
+use fnv::FnvHashMap;
 use ruffle_render::shape_utils::{DrawCommand, FillRule};
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::Arc;
 use swf::{Color, FillStyle, Point, Twips};
+use ttf_parser::GlyphId;
 
 struct GlyphToDrawing<'a>(&'a mut Drawing);
 
@@ -56,6 +58,11 @@ impl FontFileData {
     pub fn new_shared(data: Arc<dyn AsRef<[u8]>>) -> Self {
         Self(data)
     }
+
+    /// Whether both have the very same data, and not only equal ones.
+    pub fn is_same(&self, other: &Self) -> bool {
+        std::ptr::eq::<[u8]>(&**self, &**other)
+    }
 }
 
 impl std::ops::Deref for FontFileData {
@@ -88,6 +95,11 @@ impl std::fmt::Debug for FontFileData {
 pub struct FontFace {
     data: FontFileData,
     glyphs: Vec<OnceCell<Option<Glyph>>>,
+
+    /// The index of the glyph for each character that was asked for so far. Parsing the font once more
+    /// for that isn't free after all if it's one with many Chinese characters.
+    glyph_ids: RefCell<FnvHashMap<char, Option<GlyphId>>>,
+
     font_index: u32,
 
     ascender: i32,
@@ -122,6 +134,7 @@ impl FontFace {
             data,
             font_index,
             glyphs,
+            glyph_ids: Default::default(),
             ascender,
             descender,
             leading,
@@ -132,6 +145,11 @@ impl FontFace {
 
     pub fn font_index(&self) -> u32 {
         self.font_index
+    }
+
+    /// Whether this is what `new` would return for the given arguments.
+    pub fn is_from(&self, data: &FontFileData, font_index: u32) -> bool {
+        self.font_index == font_index && self.data.is_same(data)
     }
 
     pub fn data(&self) -> &[u8] {
@@ -148,11 +166,19 @@ impl FontFace {
     }
 
     pub fn get_glyph(&self, character: char) -> Option<&Glyph> {
-        let face = ttf_parser::Face::parse(&self.data, self.font_index)
-            .expect("Font was already checked to be valid");
-        if let Some(glyph_id) = face.glyph_index(character) {
+        let parse = || {
+            ttf_parser::Face::parse(&self.data, self.font_index)
+                .expect("Font was already checked to be valid")
+        };
+        let glyph_id = *self
+            .glyph_ids
+            .borrow_mut()
+            .entry(character)
+            .or_insert_with(|| parse().glyph_index(character));
+        if let Some(glyph_id) = glyph_id {
             return self.glyphs[glyph_id.0 as usize]
                 .get_or_init(|| {
+                    let face = parse();
                     let mut drawing = Drawing::new();
                     // TTF uses NonZero
                     drawing.new_fill(

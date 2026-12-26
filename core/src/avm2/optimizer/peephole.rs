@@ -1,7 +1,7 @@
 use crate::avm2::op::Op;
 
+use fnv::FnvHashSet;
 use std::cell::Cell;
-use std::collections::HashSet;
 
 /// A peephole optimizer to run before type-aware optimizations. This should be
 /// called once on the entire code slice.
@@ -57,13 +57,43 @@ pub fn push_scope_removal_peephole(ops: &[Cell<Op>]) {
     }
 }
 
+/// Pushes two values in the right order instead of swapping them afterwards.
+/// This should be called on the entire code slice.
+///
+/// Obfuscated code often begins like that, and it's not possible to eliminate
+/// any of the two values otherwise.
+pub fn swap_removal_peephole(ops: &[Cell<Op>], jump_targets: &FnvHashSet<usize>) {
+    // `Dup` depends on what comes before it
+    let is_independent = |op: Op| op.is_pure_push() && !matches!(op, Op::Dup);
+
+    let mut last_ops: [Option<&Cell<Op>>; 2] = [None; 2];
+    for (i, current_op) in ops.iter().enumerate() {
+        if jump_targets.contains(&i) {
+            last_ops = [None; 2];
+        }
+
+        if matches!(current_op.get(), Op::Swap)
+            && let [Some(first), Some(second)] = last_ops
+            && is_independent(first.get())
+            && is_independent(second.get())
+        {
+            first.swap(second);
+            current_op.set(Op::Nop);
+        }
+
+        if !current_op.get().is_nop() {
+            last_ops = [last_ops[1], Some(current_op)];
+        }
+    }
+}
+
 /// A peephole optimizer to run after type-aware optimizations, and after the
 /// scope removal peephole pass. This should be called on the entire code slice.
 ///
 /// This pass removes redundant push+pop pairs, converts arithmetic ops into
 /// their integral versions if possible, and performs other miscellaneous
 /// optimizations.
-pub fn postprocess_peephole<'gc>(ops: &[Cell<Op<'gc>>], jump_targets: &HashSet<usize>) {
+pub fn postprocess_peephole<'gc>(ops: &[Cell<Op<'gc>>], jump_targets: &FnvHashSet<usize>) {
     let mut last_op: Option<&Cell<Op<'gc>>> = None;
 
     for (i, current_op) in ops.iter().enumerate() {

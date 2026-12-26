@@ -1,8 +1,8 @@
-use crate::blend::{ComplexBlend, TrivialBlend};
+use crate::blend::{BlendType, ComplexBlend, TrivialBlend};
 use crate::layouts::BindLayouts;
 use crate::shaders::Shaders;
 use crate::surface::mask::MaskMode;
-use crate::{PosColorVertex, PosUvVertex, PosVertex};
+use crate::{PosColorVertex, PosUvVertex, PosVertex, pipeline_cache};
 use enum_map::{EnumMap, enum_map};
 use wgpu::{BlendState, PrimitiveTopology, vertex_attr_array};
 
@@ -138,8 +138,13 @@ impl Pipelines {
             PrimitiveTopology::TriangleList,
         );
 
-        let complex_blend_bindings =
+        let layer_blend_bindings =
             vec![Some(&bind_layouts.globals), None, Some(&bind_layouts.blend)];
+        let complex_blend_bindings = vec![
+            Some(&bind_layouts.globals),
+            Some(&bind_layouts.transforms),
+            Some(&bind_layouts.blend),
+        ];
 
         let complex_blend_pipelines = enum_map! {
             blend => create_shape_pipeline(
@@ -149,7 +154,11 @@ impl Pipelines {
                 &shaders.blend_shaders[blend],
                 msaa_sample_count,
                 &VERTEX_BUFFERS_DESCRIPTION_POS,
-                &complex_blend_bindings,
+                if BlendType::Complex(blend).uses_layer() {
+                    &layer_blend_bindings
+                } else {
+                    &complex_blend_bindings
+                },
                 BlendState::REPLACE,
                 0,
                 PrimitiveTopology::TriangleList,
@@ -186,50 +195,56 @@ impl Pipelines {
                 immediate_size: 0,
             });
 
-        let bitmap_opaque = device.create_render_pipeline(&create_pipeline_descriptor(
-            create_debug_label!("Bitmap opaque copy").as_deref(),
-            &shaders.bitmap_shader,
-            &shaders.bitmap_shader,
-            &bitmap_opaque_pipeline_layout,
-            None,
-            &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::COLOR,
-            })],
-            &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-            msaa_sample_count,
-            &[("late_saturate", 1.0)],
-            PrimitiveTopology::TriangleList,
-        ));
+        let bitmap_opaque = create_pipeline(
+            device,
+            create_pipeline_descriptor(
+                create_debug_label!("Bitmap opaque copy").as_deref(),
+                &shaders.bitmap_shader,
+                &shaders.bitmap_shader,
+                &bitmap_opaque_pipeline_layout,
+                None,
+                &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })],
+                &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
+                msaa_sample_count,
+                &[("late_saturate", 1.0)],
+                PrimitiveTopology::TriangleList,
+            ),
+        );
 
-        let bitmap_opaque_dummy_depth = device.create_render_pipeline(&create_pipeline_descriptor(
-            create_debug_label!("Bitmap opaque copy").as_deref(),
-            &shaders.bitmap_shader,
-            &shaders.bitmap_shader,
-            &bitmap_opaque_pipeline_layout,
-            Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Stencil8,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState {
-                    front: wgpu::StencilFaceState::IGNORE,
-                    back: wgpu::StencilFaceState::IGNORE,
-                    read_mask: 0,
-                    write_mask: 0,
-                },
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::COLOR,
-            })],
-            &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
-            msaa_sample_count,
-            &[],
-            PrimitiveTopology::TriangleList,
-        ));
+        let bitmap_opaque_dummy_depth = create_pipeline(
+            device,
+            create_pipeline_descriptor(
+                create_debug_label!("Bitmap opaque copy").as_deref(),
+                &shaders.bitmap_shader,
+                &shaders.bitmap_shader,
+                &bitmap_opaque_pipeline_layout,
+                Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Stencil8,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState {
+                        front: wgpu::StencilFaceState::IGNORE,
+                        back: wgpu::StencilFaceState::IGNORE,
+                        read_mask: 0,
+                        write_mask: 0,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                })],
+                &VERTEX_BUFFERS_DESCRIPTION_POS_UV,
+                msaa_sample_count,
+                &[],
+                PrimitiveTopology::TriangleList,
+            ),
+        );
 
         let alpha_mask_bindings = vec![
             Some(&bind_layouts.globals),
@@ -320,6 +335,16 @@ fn create_pipeline_descriptor<'a>(
     }
 }
 
+fn create_pipeline(
+    device: &wgpu::Device,
+    descriptor: wgpu::RenderPipelineDescriptor,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        cache: pipeline_cache::current().as_ref(),
+        ..descriptor
+    })
+}
+
 #[expect(clippy::too_many_arguments)]
 fn create_shape_pipeline(
     name: &str,
@@ -341,52 +366,58 @@ fn create_shape_pipeline(
     });
 
     let mask_render_state = |mask_name, stencil_state, write_mask| {
-        device.create_render_pipeline(&create_pipeline_descriptor(
-            create_debug_label!("{} pipeline {}", name, mask_name).as_deref(),
-            shader,
-            shader,
-            &pipeline_layout,
-            Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Stencil8,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState {
-                    front: stencil_state,
-                    back: stencil_state,
-                    read_mask: !0,
-                    write_mask: !0,
-                },
-                bias: Default::default(),
-            }),
-            &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(blend),
-                write_mask,
-            })],
-            vertex_buffers_layout,
-            msaa_sample_count,
-            &[],
-            primitive_topology,
-        ))
+        create_pipeline(
+            device,
+            create_pipeline_descriptor(
+                create_debug_label!("{} pipeline {}", name, mask_name).as_deref(),
+                shader,
+                shader,
+                &pipeline_layout,
+                Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Stencil8,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState {
+                        front: stencil_state,
+                        back: stencil_state,
+                        read_mask: !0,
+                        write_mask: !0,
+                    },
+                    bias: Default::default(),
+                }),
+                &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask,
+                })],
+                vertex_buffers_layout,
+                msaa_sample_count,
+                &[],
+                primitive_topology,
+            ),
+        )
     };
 
     ShapePipeline::build(
-        device.create_render_pipeline(&create_pipeline_descriptor(
-            create_debug_label!("{} stencilless pipeline", name).as_deref(),
-            shader,
-            shader,
-            &pipeline_layout,
-            None,
-            &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            vertex_buffers_layout,
-            msaa_sample_count,
-            &[],
-            primitive_topology,
-        )),
+        create_pipeline(
+            device,
+            create_pipeline_descriptor(
+                create_debug_label!("{} stencilless pipeline", name).as_deref(),
+                shader,
+                shader,
+                &pipeline_layout,
+                None,
+                &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                vertex_buffers_layout,
+                msaa_sample_count,
+                &[],
+                primitive_topology,
+            ),
+        ),
         |mask_mode| match mask_mode {
             MaskMode::NoMask => mask_render_state(
                 "no mask",

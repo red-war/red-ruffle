@@ -93,19 +93,34 @@ impl SwapChainTarget {
             width,
             height,
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: capabilities.alpha_modes[0],
+            // Android only gives a picture back once the screen shows the next one. If all others are
+            // still on their way there, that leaves too little time for drawing.
+            desired_maximum_frame_latency: if cfg!(target_os = "android") { 3 } else { 2 },
+            // There are none if the surface is already gone.
+            alpha_mode: capabilities
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: if linear_format == format {
                 vec![format]
             } else {
                 vec![format, linear_format]
             },
         };
-        surface.configure(device, &surface_config);
-        Self {
+        let target = Self {
             surface_config,
             window_surface: surface,
-        }
+        };
+        target.configure(device);
+        target
+    }
+
+    fn configure(&self, device: &wgpu::Device) {
+        // A surface can get lost at any time. There are no textures then, but everything else still
+        // works, so this drops the error rather than treating it as fatal.
+        let _scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.window_surface.configure(device, &self.surface_config);
     }
 }
 
@@ -115,7 +130,7 @@ impl RenderTarget for SwapChainTarget {
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.surface_config.width = width;
         self.surface_config.height = height;
-        self.window_surface.configure(device, &self.surface_config);
+        self.configure(device);
     }
 
     fn format(&self) -> wgpu::TextureFormat {
@@ -192,6 +207,10 @@ pub struct TextureBufferInfo {
 pub struct TextureTarget {
     pub size: wgpu::Extent3d,
     pub texture: wgpu::Texture,
+
+    /// The default view of the texture.
+    pub view: wgpu::TextureView,
+
     pub format: wgpu::TextureFormat,
     pub buffer: Option<TextureBufferInfo>,
 }
@@ -253,6 +272,7 @@ impl TextureTarget {
         });
         Ok(Self {
             size,
+            view: texture.create_view(&Default::default()),
             texture,
             format,
             buffer: Some(TextureBufferInfo {
@@ -292,9 +312,7 @@ impl RenderTarget for TextureTarget {
     }
 
     fn get_next_texture(&mut self) -> Option<Self::Frame> {
-        Some(TextureTargetFrame(
-            self.texture.create_view(&Default::default()),
-        ))
+        Some(TextureTargetFrame(self.view.clone()))
     }
 
     #[instrument(level = "debug", skip_all)]

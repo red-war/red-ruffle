@@ -3,6 +3,26 @@ import { DataLoadOptions, URLLoadOptions } from "../config/index.js";
 
 import { ReadyState } from "./index.js";
 
+/**
+ * Figures that tell how well the content of a player runs.
+ */
+export interface PlayerPerformance {
+    /**
+     * The number of frames that have been drawn so far.
+     */
+    framesDrawn: number;
+
+    /**
+     * How many frames the content wants to have per second.
+     */
+    frameRate: number;
+
+    /**
+     * The size of the player's memory, in bytes.
+     */
+    memory: number;
+}
+
 export interface PlayerV1 {
     /**
      * Adds a handler for arbitrary "fs commands" from a movie in this player.
@@ -94,6 +114,29 @@ export interface PlayerV1 {
      * @param value The volume. 1.0 is 100% volume.
      */
     set volume(value: number);
+
+    /**
+     * Figures that tell how well the content runs, or null if there is none.
+     */
+    get performance(): PlayerPerformance | null;
+
+    /**
+     * Sets whether windows within the content, such as dialogs, are kept in
+     * view. Those that are partly beyond the edges of the player are moved to
+     * the middle of it, and shown smaller if they don't fit.
+     *
+     * @param fit Whether to do so.
+     */
+    setFitWindows(fit: boolean): void;
+
+    /**
+     * Reserves some room at the bottom of the player that the content doesn't
+     * know about. Content that adapts to its size keeps clear of it, so only
+     * what it has put below the visible area shows up there.
+     *
+     * @param height The height of the room, in pixels of the content.
+     */
+    setFooterHeight(height: number): void;
 
     /**
      * Checks if this player is allowed to be fullscreen by the browser.

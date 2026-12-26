@@ -1,3 +1,6 @@
+mod all_passes;
+
+use self::all_passes::AllPasses;
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
@@ -26,6 +29,55 @@ struct BlurUniform {
     last_weight: f32,
 }
 
+/// The weights of the pixels in a single pass.
+///
+/// See this article for additional information on the fractional blur algorithm, as this
+/// implementation was inspired by it: https://fgiesen.wordpress.com/2012/08/01/fast-blurs-2/
+#[derive(Copy, Clone, Debug)]
+struct Kernel {
+    /// Full width of the kernel (left edge to right edge)
+    full_size: f32,
+
+    /// The number of pixels on either side of the center that have a weight of 1.
+    m: f32,
+
+    /// The weight of the next pixel on either side.
+    alpha: f32,
+}
+
+impl Kernel {
+    fn new(strength: f32) -> Option<Self> {
+        let full_size = strength.min(255.0);
+        if full_size <= 1.0 {
+            // A width of 1 or less is a noop (it'd just sample itself and nothing else)
+            return None;
+        }
+
+        // This is how much the blur "extends past" the center pixel to either side.
+        let radius = (full_size - 1.0) / 2.0;
+
+        // This is how many simple double-1 weighted pixel pairs we can sample in the center.
+        // Note how we're not using floor() here. This is to guarantee that alpha is not 0 when
+        // radius is a whole number: That would cause a division by it to end the universe,
+        // and more importantly, also waste at least one sampling of the texture (the first one).
+        // This way, alpha is 1 instead in those cases (with m being one smaller), and the last
+        // two samplings can be fused into one, at the right place and with the right weight.
+        let m = radius.ceil() - 1.0;
+
+        // Not the transparency kind. It's almost the fractional part of radius.
+        // If radius is a whole number, however, it's 1 instead of 0.
+        // The rounding is done to imitate the fixed-point calculations in Flash Player,
+        // improving emulation accuracy somewhat.
+        let alpha = ((radius - m) * 255.0).floor() / 255.0;
+
+        Some(Self {
+            full_size,
+            m,
+            alpha,
+        })
+    }
+}
+
 pub struct BlurFilter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -34,6 +86,7 @@ pub struct BlurFilter {
     vertices_size: wgpu::BufferSize,
     uniform_size: wgpu::BufferSize,
     pipelines: SampleCountMap<OnceLock<wgpu::RenderPipeline>>,
+    all_passes: OnceLock<Option<AllPasses>>,
 }
 
 impl BlurFilter {
@@ -96,6 +149,7 @@ impl BlurFilter {
 
         Self {
             pipelines: Default::default(),
+            all_passes: Default::default(),
             pipeline_layout,
             vertex_buffer,
             uniform_buffer,
@@ -141,9 +195,45 @@ impl BlurFilter {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::pipeline_cache::current().as_ref(),
                 })
         })
+    }
+
+    /// What can do all passes of a filter at once, unless they have to be done one by one.
+    fn all_passes(
+        &self,
+        descriptors: &Descriptors,
+        source: &FilterSource,
+        passes: u8,
+    ) -> Option<&AllPasses> {
+        if passes > 1
+            && source.is_entire_texture()
+            && source.texture.sample_count() == 1
+            && source.texture.format() == wgpu::TextureFormat::Rgba8Unorm
+            && AllPasses::fits(source.size)
+        {
+            self.all_passes
+                .get_or_init(|| AllPasses::new(descriptors))
+                .as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// How many render passes `apply` needs, more or less.
+    pub fn count_passes(
+        &self,
+        descriptors: &Descriptors,
+        source: &FilterSource,
+        passes: u8,
+    ) -> u32 {
+        if self.all_passes(descriptors, source, passes).is_some() {
+            // One, and a copy
+            2
+        } else {
+            2 * u32::from(passes)
+        }
     }
 
     pub fn apply(
@@ -157,6 +247,24 @@ impl BlurFilter {
     ) -> Option<CommandTarget> {
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
+        let horizontal_kernel = Kernel::new(filter.blur_x.to_f32());
+        let vertical_kernel = Kernel::new(filter.blur_y.to_f32());
+
+        if (horizontal_kernel.is_some() || vertical_kernel.is_some())
+            && let Some(all_passes) = self.all_passes(descriptors, source, filter.num_passes())
+        {
+            return Some(all_passes.apply(
+                descriptors,
+                texture_pool,
+                draw_encoder,
+                staging_belt,
+                source,
+                horizontal_kernel,
+                vertical_kernel,
+                filter.num_passes().into(),
+            ));
+        }
+
         let pipeline = self.pipeline(descriptors, sample_count);
 
         let mut flip = CommandTarget::new(
@@ -190,27 +298,28 @@ impl BlurFilter {
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
 
-        let source_view = source.texture.create_view(&Default::default());
         let mut first = true;
         for _ in 0..(filter.num_passes() as usize) {
             for i in 0..2 {
                 let horizontal = i % 2 == 0;
-                let strength = if horizontal {
-                    filter.blur_x.to_f32()
+                let kernel = if horizontal {
+                    horizontal_kernel
                 } else {
-                    filter.blur_y.to_f32()
+                    vertical_kernel
                 };
-                // Full width of the kernel (left edge to right edge)
-                let full_size = strength.min(255.0);
-                if full_size <= 1.0 {
-                    // A width of 1 or less is a noop (it'd just sample itself and nothing else)
+                let Some(Kernel {
+                    full_size,
+                    m,
+                    alpha,
+                }) = kernel
+                else {
                     continue;
-                }
+                };
 
                 let (previous_view, previous_vertices, previous_width, previous_height) = if first {
                     first = false;
                     (
-                        &source_view,
+                        source.view,
                         self.vertex_buffer.slice(..),
                         source.texture.width() as f32,
                         source.texture.height() as f32,
@@ -226,25 +335,6 @@ impl BlurFilter {
                         flip.height() as f32,
                     )
                 };
-
-                // See this article for additional information on the fractional blur algorithm, as this
-                // implementation was inspired by it: https://fgiesen.wordpress.com/2012/08/01/fast-blurs-2/
-
-                // This is how much the blur "extends past" the center pixel to either side.
-                let radius = (full_size - 1.0) / 2.0;
-
-                // This is how many simple double-1 weighted pixel pairs we can sample in the center.
-                // Note how we're not using floor() here. This is to guarantee that alpha is not 0 when
-                // radius is a whole number: That would cause the division below to end the universe,
-                // and more importantly, also waste at least one sampling of the texture (the first one).
-                // This way, alpha is 1 instead in those cases (with m being one smaller), and the last
-                // two samplings can be fused into one, at the right place and with the right weight.
-                let m = radius.ceil() - 1.0;
-                // Not the transparency kind. It's almost the fractional part of radius.
-                // If radius is a whole number, however, it's 1 instead of 0.
-                // The rounding is done to imitate the fixed-point calculations in Flash Player,
-                // improving emulation accuracy somewhat.
-                let alpha = ((radius - m) * 255.0).floor() / 255.0;
 
                 // These control how and where the last pair of pixels are to be sampled,
                 // so that the next-to-last will end up with an effective weight of 1.0,

@@ -12,8 +12,9 @@ use crate::avm2::globals::{
     SystemClassDefs, SystemClasses, init_builtin_system_class_defs, init_builtin_system_classes,
     init_native_system_classes,
 };
+use crate::avm2::memo::Memos;
 use crate::avm2::method::{Method, NativeMethodImpl};
-use crate::avm2::object::{FunctionObject, WorkerObject};
+use crate::avm2::object::WorkerObject;
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::script::{Script, TranslationUnit};
 use crate::avm2::stack::Stack;
@@ -50,6 +51,7 @@ mod flv;
 mod function;
 pub mod globals;
 mod index;
+mod memo;
 mod metadata;
 mod method;
 mod multiname;
@@ -64,6 +66,7 @@ mod qname;
 mod regexp;
 mod scope;
 pub mod script;
+mod search;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
 mod stack;
@@ -80,10 +83,12 @@ pub use crate::avm2::call_stack::CallStack;
 pub use crate::avm2::class::Class;
 #[allow(unused)] // For debug_ui
 pub use crate::avm2::domain::{Domain, DomainPtr};
+pub use crate::avm2::dynamic_map::DynamicKey;
 pub use crate::avm2::error::Error;
 pub use crate::avm2::flv::FlvValueAvm2Ext;
 pub use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::globals::flash::ui::context_menu::make_context_menu_state;
+pub use crate::avm2::memo::{MemoSettings, MemoStatistics};
 pub use crate::avm2::multiname::Multiname;
 pub use crate::avm2::namespace::{CommonNamespaces, Namespace};
 pub use crate::avm2::object::{
@@ -119,6 +124,12 @@ pub struct Avm2<'gc> {
 
     /// The current call stack of the player.
     call_stack: GcRefLock<'gc, CallStack<'gc>>,
+
+    /// The results of methods that don't have to be worked out again.
+    memos: Memos<'gc>,
+
+    /// The actions before the ones in `UpdateContext::actions_since_timeout_check`.
+    earlier_actions: u64,
 
     /// This domain is used exclusively for classes from playerglobals
     playerglobals_domain: Domain<'gc>,
@@ -214,6 +225,8 @@ impl<'gc> Avm2<'gc> {
             stack: Stack::new(mc),
             scope_stack: Vec::new(),
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
+            memos: Memos::new(),
+            earlier_actions: 0,
             playerglobals_domain,
             stage_domain,
             system_classes: None,
@@ -307,19 +320,6 @@ impl<'gc> Avm2<'gc> {
         // Script `global` classes extend Object
         let bound_superclass = Some(context.avm2.classes().object);
 
-        // Provide a callee object if necessary
-        let callee = if method.needs_arguments_object() {
-            Some(FunctionObject::from_method(
-                context,
-                method,
-                scope,
-                Some(global_object.into()),
-                bound_superclass,
-            ))
-        } else {
-            None
-        };
-
         // TODO can we skip creating this temporary Activation?
         let mut activation = Activation::from_nothing(context);
 
@@ -330,7 +330,7 @@ impl<'gc> Avm2<'gc> {
             bound_superclass,
             FunctionArgs::empty(),
             &mut activation,
-            callee,
+            None,
         )?;
 
         Ok(())
@@ -520,6 +520,7 @@ impl<'gc> Avm2<'gc> {
     }
 
     /// Load an ABC file embedded in a `DoAbc` or `DoAbc2` tag.
+    /// Loads an ABC file. It has to be part of the movie's data.
     pub fn do_abc(
         context: &mut UpdateContext<'gc>,
         data: &[u8],
@@ -529,7 +530,7 @@ impl<'gc> Avm2<'gc> {
         movie: SwfMovie<'gc>,
     ) -> Result<Option<Script<'gc>>, Error<'gc>> {
         let mut reader = Reader::new(data);
-        let abc = match reader.read() {
+        let abc = match reader.read_with(|data| movie.range_of(data)) {
             Ok(abc) => abc,
             Err(AbcParseError::MethodInfoOutOfBounds {
                 method_count,
@@ -574,7 +575,7 @@ impl<'gc> Avm2<'gc> {
         movie: SwfMovie<'gc>,
     ) {
         let mut reader = Reader::new(data);
-        let Ok(abc) = reader.read() else {
+        let Ok(abc) = reader.read_with(|data| movie.range_of(data)) else {
             panic!("Builtin ABC should be valid");
         };
 
@@ -677,6 +678,25 @@ impl<'gc> Avm2<'gc> {
 
     pub fn set_optimizer_settings(&mut self, settings: OptimizerSettings) {
         self.optimizer_settings = settings;
+    }
+
+    pub fn set_memo_settings(&mut self, settings: MemoSettings) {
+        self.memos.set_settings(settings);
+    }
+
+    /// What has come out of keeping the results of methods so far.
+    pub fn memo_statistics(&self) -> MemoStatistics {
+        self.memos.statistics
+    }
+
+    /// The number that has to be used instead of a random one, if any.
+    fn fixed_random_number(&mut self) -> Option<f64> {
+        self.memos.random_number()
+    }
+
+    /// Must be called after every frame.
+    pub fn end_frame(context: &mut UpdateContext<'gc>) {
+        context.avm2.memos.end_frame(context.gc());
     }
 
     // Report an uncaught AVM2 error.

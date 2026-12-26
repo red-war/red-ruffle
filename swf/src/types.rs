@@ -1186,21 +1186,22 @@ pub struct MorphShape {
     pub shape: Vec<ShapeRecord>,
 }
 
+/// Font data of DefineFont. `S` stands for the shape of a glyph.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Font1 {
+pub struct Font1<S = Vec<ShapeRecord>> {
     pub id: CharacterId,
-    pub glyphs: Vec<Vec<ShapeRecord>>,
+    pub glyphs: Vec<S>,
 }
 
-/// Font data shared by DefineFont2 and DefineFont3.
+/// Font data shared by DefineFont2 and DefineFont3. `S` stands for the shape of a glyph.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Font2<'a> {
+pub struct Font2<'a, S = Vec<ShapeRecord>> {
     pub version: u8,
     pub id: CharacterId,
     pub name: &'a SwfStr,
     pub language: Language,
     pub layout: Option<FontLayout>,
-    pub glyphs: Vec<Glyph>,
+    pub glyphs: Vec<Glyph<S>>,
     pub flags: FontFlag,
 }
 
@@ -1228,8 +1229,8 @@ pub struct Font4<'a> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Glyph {
-    pub shape_records: Vec<ShapeRecord>,
+pub struct Glyph<S = Vec<ShapeRecord>> {
+    pub shape_records: S,
     pub code: u16,
     pub advance: u16,
     pub bounds: Option<Rectangle<Twips>>,

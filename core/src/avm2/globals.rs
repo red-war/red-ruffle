@@ -19,6 +19,7 @@ mod boolean;
 mod class;
 mod concurrent;
 mod date;
+pub mod effects;
 mod error;
 pub mod flash;
 mod function;
@@ -498,8 +499,8 @@ pub fn init_early_classes<'gc>(
     // AS method implementations don't ever use properties from the outer ScopeChain.
     // However, we do need to ensure that the outer ScopeChain isn't zero-sized.
     // We will need to replace this ScopeChain once the script is created.
-    let dummy_object =
-        ScriptObject::custom_object(mc, object_i_class, None, object_i_class.vtable());
+    let object_vtable = object_i_class.vtable(activation.context);
+    let dummy_object = ScriptObject::custom_object(mc, object_i_class, None, object_vtable);
 
     let empty_scope = ScopeChain::new(tunit.domain());
     let dummy_scope = empty_scope.chain(mc, &[Scope::new(dummy_object.into())]);
@@ -842,6 +843,10 @@ pub fn init_native_system_classes(activation: &mut Activation<'_, '_>) {
 /// into the environment. See 'core/src/avm2/globals/README.md' for more information
 pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>, domain: Domain<'gc>) {
     context.avm2.native_method_table = native::NATIVE_METHOD_TABLE;
+    context.avm2.memos.effects = effects::known_effects(
+        native::NATIVE_METHOD_NAMES,
+        context.avm2.native_method_table,
+    );
     context.avm2.native_instance_allocator_table = native::NATIVE_INSTANCE_ALLOCATOR_TABLE;
     context.avm2.native_call_handler_table = native::NATIVE_CALL_HANDLER_TABLE;
     context.avm2.native_custom_constructor_table = native::NATIVE_CUSTOM_CONSTRUCTOR_TABLE;

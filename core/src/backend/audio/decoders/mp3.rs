@@ -184,9 +184,8 @@ impl Decoder for Mp3Decoder {
 }
 
 /// Returns the sample rate and length of the given MP3.
-pub fn mp3_metadata(data: &std::sync::Arc<[u8]>) -> Result<Mp3Metadata, Error> {
-    let source =
-        io::MediaSourceStream::new(Box::new(Cursor::new(data.clone())), Default::default());
+pub fn mp3_metadata(data: impl AsRef<[u8]> + Send + Sync + 'static) -> Result<Mp3Metadata, Error> {
+    let source = io::MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
     let reader = SymphoniaMpaReader::try_new(source, &Default::default())?;
     let track = reader.default_track().ok_or(Error::NoDefaultTrack)?;
     let num_sample_frames = track.codec_params.n_frames.unwrap_or_default() as u32;

@@ -17,9 +17,11 @@ use crate::avm2::value::Value;
 use crate::avm2::{ArrayObject, ArrayStorage};
 use crate::avm2::{ClassObject, Error};
 use crate::context::UpdateContext;
-use crate::display_object::{BoundsMode, DisplayObject, HitTestOptions, TDisplayObject};
+use crate::display_object::{
+    BoundsMode, DisplayObject, HitTestOptions, TDisplayObject, TDisplayObjectContainer,
+};
 use crate::ecma_conversions::round_to_even;
-use crate::string::AvmString;
+use crate::string::{AvmString, WStr};
 use crate::types::{Degrees, Percent};
 use crate::vminterface::Instantiator;
 use crate::{avm2_stub_getter, avm2_stub_setter};
@@ -86,6 +88,21 @@ pub fn set_alpha<'gc>(
     Ok(Value::Undefined)
 }
 
+/// The bounds that a script gets the size of an object from, relative to its parent.
+///
+/// The world map in the game has towers with lights that turn, and reach beyond the edge of the map for a
+/// moment every few seconds. The game works out from its size how far the map can be dragged, so it would
+/// jerk each time while it's at that edge. This part of the map is always as large as the ground.
+fn script_bounds<'gc>(object: DisplayObject<'gc>) -> Rectangle<Twips> {
+    let ground = object
+        .as_container()
+        .and_then(|map| map.child_by_name(WStr::from_units(b"colorMaskPanel"), true));
+    match ground {
+        Some(ground) => object.base().matrix() * ground.local_bounds(BoundsMode::Script),
+        None => object.local_bounds(BoundsMode::Script),
+    }
+}
+
 /// Implements `height`'s getter.
 pub fn get_height<'gc>(
     _activation: &mut Activation<'_, 'gc>,
@@ -95,7 +112,7 @@ pub fn get_height<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(dobj) = this.as_display_object() {
-        return Ok(dobj.height().into());
+        return Ok(script_bounds(dobj).height().to_pixels().into());
     }
 
     Ok(Value::Undefined)
@@ -200,7 +217,7 @@ pub fn get_width<'gc>(
     let this = this.as_object().unwrap();
 
     if let Some(dobj) = this.as_display_object() {
-        return Ok(dobj.width().into());
+        return Ok(script_bounds(dobj).width().to_pixels().into());
     }
 
     Ok(Value::Undefined)
@@ -841,7 +858,7 @@ pub fn set_transform<'gc>(
     if let Some(parent) = dobj.parent() {
         // Self-transform changes are automatically handled,
         // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-        parent.invalidate_cached_bitmap();
+        parent.check_cached_bitmap();
     }
 
     Ok(Value::Undefined)

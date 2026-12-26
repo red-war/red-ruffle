@@ -1,7 +1,10 @@
+pub mod bounds;
 pub mod buffers;
 mod chunk;
 mod commands;
 pub mod mask;
+mod merging;
+mod stages;
 pub mod target;
 
 use crate::backend::RenderTargetMode;
@@ -13,10 +16,11 @@ use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
 pub use crate::surface::commands::LayerRef;
 use crate::surface::commands::chunk_blends;
-use crate::utils::run_copy_pipeline;
 use crate::utils::supported_sample_count;
+use crate::utils::{copy_bind_group, run_copy_pipeline};
 use crate::{Descriptors, Pipelines};
-use chunk::{Chunk, CommandRenderer};
+use chunk::{Chunk, CommandRenderer, DrawCommand, set_scissor};
+use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
@@ -81,7 +85,10 @@ impl Surface {
         layer: LayerRef<'encoder>,
         texture_pool: &'global mut TexturePool,
     ) {
-        let target = self.draw_commands(
+        // In other cases, the commands could use the texture that they're meant for.
+        let is_direct = matches!(render_target_mode, RenderTargetMode::FreshWithColor(_));
+        let (target, is_complete) = self.draw_commands_to(
+            is_direct.then_some(frame_view),
             render_target_mode,
             descriptors,
             meshes,
@@ -91,7 +98,11 @@ impl Surface {
             draw_encoder,
             layer,
             texture_pool,
+            (0, 0),
         );
+        if is_complete {
+            return;
+        }
 
         run_copy_pipeline(
             descriptors,
@@ -103,6 +114,7 @@ impl Surface {
         );
     }
 
+    /// `origin` is the position of the surface relative to the coordinates in the commands.
     #[expect(clippy::too_many_arguments)]
     #[instrument(level = "debug", skip_all)]
     pub fn draw_commands<'encoder, 'global: 'encoder>(
@@ -116,7 +128,45 @@ impl Surface {
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
+        origin: (i32, i32),
     ) -> CommandTarget {
+        let (target, _) = self.draw_commands_to(
+            None,
+            render_target_mode,
+            descriptors,
+            meshes,
+            commands,
+            staging_belt,
+            chunk_buffers,
+            draw_encoder,
+            nearest_layer,
+            texture_pool,
+            origin,
+        );
+        target
+    }
+
+    /// The same as `draw_commands`, but tries to have the result in `output`, where it's needed in the
+    /// end. Returns whether that has worked, in which case it isn't complete in the target.
+    ///
+    /// Graphics processors that render in tiles have to load and store all of a surface for each pass,
+    /// so this saves a considerable part of the time for a frame.
+    #[expect(clippy::too_many_arguments)]
+    fn draw_commands_to<'encoder, 'global: 'encoder>(
+        &self,
+        output: Option<&wgpu::TextureView>,
+        render_target_mode: RenderTargetMode,
+        descriptors: &'encoder Descriptors,
+        meshes: &'encoder Vec<Mesh>,
+        commands: CommandList,
+        staging_belt: &'encoder mut wgpu::util::StagingBelt,
+        chunk_buffers: &'encoder mut ChunkBuffers,
+        draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+        nearest_layer: LayerRef<'encoder>,
+        texture_pool: &'encoder mut TexturePool,
+        origin: (i32, i32),
+    ) -> (CommandTarget, bool) {
+        let mut is_complete = false;
         let target = CommandTarget::new(
             descriptors,
             texture_pool,
@@ -136,8 +186,8 @@ impl Surface {
             draw_encoder,
             meshes,
             self.quality,
-            target.width(),
-            target.height(),
+            &target,
+            origin,
             match nearest_layer {
                 LayerRef::Current => LayerRef::Parent(&target),
                 layer => layer,
@@ -145,19 +195,61 @@ impl Surface {
             texture_pool,
         );
 
-        for chunk in chunks {
+        let mut chunks = chunks.into_iter().peekable();
+        while let Some(chunk) = chunks.next() {
             match chunk {
                 Chunk::Draw {
+                    blend_regions,
                     chunk,
                     needs_stencil,
                     chunk_buffer_builder,
                 } => {
+                    for region in blend_regions {
+                        target.update_blend_buffer(descriptors, texture_pool, draw_encoder, region);
+                    }
                     chunk_buffer_builder.copy_to(
                         staging_belt,
                         &descriptors.device,
                         draw_encoder,
                         chunk_buffers,
                     );
+
+                    let output = output.filter(|_| chunks.peek().is_none());
+                    is_complete = output.is_some();
+                    // What was drawn before is only in the target, so that comes first.
+                    let mut background = None;
+                    let color_attachment =
+                        match output {
+                            Some(output) if self.sample_count > 1 => target
+                                .color_attachments()
+                                .map(|attachment| wgpu::RenderPassColorAttachment {
+                                    resolve_target: Some(output),
+                                    ..attachment
+                                }),
+                            Some(output) => {
+                                let clear_color = target.take_clear_color();
+                                if clear_color.is_none() {
+                                    background =
+                                        Some(copy_bind_group(descriptors, target.color_view()));
+                                }
+                                Some(wgpu::RenderPassColorAttachment {
+                                    view: output,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(clear_color.unwrap_or_default()),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })
+                            }
+                            None => target.color_attachments(),
+                        };
+                    let last_mask_state = chunk.iter().rev().find_map(|command| match command {
+                        DrawCommand::SetMask(state) => Some(*state),
+                        _ => None,
+                    });
+                    let keeps_stencil = last_mask_state.unwrap_or(mask_state).count > 0;
+
                     let mut render_pass = draw_encoder.scoped_render_pass(
                         format!(
                             "Chunked draw calls {}",
@@ -168,15 +260,26 @@ impl Surface {
                             }
                         ),
                         wgpu::RenderPassDescriptor {
-                            color_attachments: &[target.color_attachments()],
+                            color_attachments: &[color_attachment],
                             depth_stencil_attachment: if needs_stencil {
-                                target.stencil_attachment(descriptors, texture_pool)
+                                target.stencil_attachment(
+                                    descriptors,
+                                    texture_pool,
+                                    mask_state.count > 0,
+                                    keeps_stencil,
+                                )
                             } else {
                                 None
                             },
                             ..Default::default()
                         },
                     );
+                    if let Some(background) = &background {
+                        let pipeline = descriptors.copy_pipeline(self.format, 1, needs_stencil);
+                        render_pass.set_pipeline(&pipeline);
+                        render_pass.set_bind_group(2, background, &[]);
+                        render_pass.draw(0..3, 0..1);
+                    }
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
                     let mut renderer = CommandRenderer::new(
@@ -187,17 +290,30 @@ impl Surface {
                     );
 
                     for command in &chunk {
-                        renderer.execute(&mut render_pass.scope(command.name()), command);
+                        // There are so many of these that keeping track of them takes a while.
+                        if cfg!(any(
+                            feature = "profile-with-tracy",
+                            feature = "render_debug_labels"
+                        )) {
+                            renderer.execute(&mut render_pass.scope(command.name()), command);
+                        } else {
+                            renderer.execute(&mut render_pass, command);
+                        }
                     }
                 }
                 Chunk::Blend {
                     texture,
                     blend_mode: ChunkBlendMode::Shader(shader),
                     needs_stencil,
+                    scissor: _,
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
-                    let parent_blend_buffer =
-                        target.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let parent_blend_buffer = target.update_blend_buffer(
+                        descriptors,
+                        texture_pool,
+                        draw_encoder,
+                        PixelRegion::for_whole_size(target.width(), target.height()),
+                    );
                     run_pixelbender_shader_impl(
                         descriptors,
                         shader,
@@ -222,7 +338,7 @@ impl Surface {
                         draw_encoder,
                         target.color_attachments(),
                         target.sample_count(),
-                        &FilterSource::for_entire_texture(texture.texture()),
+                        &FilterSource::for_entire_texture(texture.texture(), texture.view()),
                     )
                     .expect("Failed to run PixelBender blend mode");
                 }
@@ -230,6 +346,7 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil,
+                    scissor,
                 } => {
                     let parent = match blend_mode {
                         ComplexBlend::Alpha | ComplexBlend::Erase => {
@@ -245,8 +362,12 @@ impl Surface {
                         _ => &target,
                     };
 
-                    let parent_blend_buffer =
-                        parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let parent_blend_buffer = parent.update_blend_buffer(
+                        descriptors,
+                        texture_pool,
+                        draw_encoder,
+                        PixelRegion::for_whole_size(parent.width(), parent.height()),
+                    );
 
                     let blend_bind_group =
                         descriptors
@@ -299,7 +420,7 @@ impl Surface {
                             .as_deref(),
                             color_attachments: &[target.color_attachments()],
                             depth_stencil_attachment: if needs_stencil {
-                                target.stencil_attachment(descriptors, texture_pool)
+                                target.stencil_attachment(descriptors, texture_pool, true, true)
                             } else {
                                 None
                             },
@@ -308,7 +429,9 @@ impl Surface {
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
 
                     if needs_stencil {
-                        mask_state.apply_stencil_reference(&mut render_pass);
+                        if let Some(reference) = mask_state.stencil_reference() {
+                            render_pass.set_stencil_reference(reference);
+                        }
                         render_pass.set_pipeline(
                             self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),
                         );
@@ -316,6 +439,10 @@ impl Surface {
                         render_pass.set_pipeline(
                             self.pipelines.complex_blends[blend_mode].stencilless_pipeline(),
                         );
+                    }
+
+                    if let Some(scissor) = scissor {
+                        set_scissor(&mut render_pass, &scissor);
                     }
 
                     render_pass.set_bind_group(2, &blend_bind_group, &[]);
@@ -333,6 +460,14 @@ impl Surface {
                     );
 
                     render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
+
+                    // See `Stages::reset_scissor`.
+                    if scissor.is_some() {
+                        set_scissor(
+                            &mut render_pass,
+                            &PixelRegion::for_whole_size(target.width(), target.height()),
+                        );
+                    }
                 }
             }
         }
@@ -340,7 +475,7 @@ impl Surface {
         // If nothing happened, ensure it's cleared so we don't operate on garbage data
         target.ensure_cleared(draw_encoder);
 
-        target
+        (target, is_complete)
     }
 
     pub fn quality(&self) -> StageQuality {

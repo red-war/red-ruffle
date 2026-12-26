@@ -12,7 +12,11 @@ import {
     WindowMode,
     BfcacheBehavior,
 } from "../../public/config/index.js";
-import { MovieMetadata, ReadyState } from "../../public/player/index.js";
+import {
+    MovieMetadata,
+    PlayerPerformance,
+    ReadyState,
+} from "../../public/player/index.js";
 import { ruffleShadowTemplate } from "../ui/shadow-template.js";
 import { localizeElements, text, textAsParagraphs } from "../i18n.js";
 import { swfFileName } from "../../swf-utils.js";
@@ -237,10 +241,18 @@ export class InnerPlayer {
         this.virtualKeyboard = this.shadow.getElementById(
             "virtual-keyboard",
         )! as unknown as HTMLInputElement;
-        this.virtualKeyboard.addEventListener(
-            "input",
-            this.virtualKeyboardInput.bind(this),
-        );
+        this.virtualKeyboard.addEventListener("input", (event) => {
+            if ((event as InputEvent).isComposing) {
+                // The composition would end if the text was taken away.
+                this.instance?.compose_text(this.virtualKeyboard.value);
+            } else {
+                this.virtualKeyboardInput();
+            }
+        });
+        this.virtualKeyboard.addEventListener("compositionend", () => {
+            this.instance?.commit_text(this.virtualKeyboard.value);
+            this.virtualKeyboard.value = "";
+        });
         this.saveManager = this.shadow.getElementById(
             "save-manager",
         )! as HTMLDivElement;
@@ -503,10 +515,9 @@ export class InnerPlayer {
      * Starts a background tick loop while the tab is hidden.
      */
     private startBackgroundTick(): void {
-        const intervalMs = 1000 / (this.metadata?.frameRate || 24);
+        // Flash Player ran hidden movies at 2 frames per second, too.
+        const intervalMs = 500;
 
-        // intervalMs is always a number (dividing 1000 by anything yields a number
-        // or NaN), so no code injection via the template literal is possible.
         const workerCode = `
             const intervalMs = ${intervalMs};
             self.onmessage = () => {
@@ -1065,6 +1076,25 @@ export class InnerPlayer {
         if (this.instance) {
             this.instance.set_volume(value);
         }
+    }
+
+    get performance(): PlayerPerformance | null {
+        const figures = this.instance?.performance();
+        return figures
+            ? {
+                  framesDrawn: figures[0]!,
+                  frameRate: figures[1]!,
+                  memory: figures[2]!,
+              }
+            : null;
+    }
+
+    setFitWindows(fit: boolean): void {
+        this.instance?.set_fit_windows(fit);
+    }
+
+    setFooterHeight(height: number): void {
+        this.instance?.set_footer_height(height);
     }
 
     /**

@@ -8,6 +8,7 @@ use crate::avm2::error::{
 };
 use crate::avm2::function::{FunctionArgs, exec};
 use crate::avm2::index::ArrayIndex;
+use crate::avm2::method::MethodKind;
 use crate::avm2::object::{NamespaceObject, Object, TObject};
 use crate::avm2::property::Property;
 use crate::avm2::script::TranslationUnit;
@@ -692,6 +693,10 @@ impl<'gc> Value<'gc> {
         hint: Option<Hint>,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        if self.as_object().is_some() && activation.context.avm2.memos.is_watching() {
+            activation.end_watch("converts an object to a primitive value")?;
+        }
+
         let hint = hint.unwrap_or_else(|| match self {
             Value::Object(o) => o.default_hint(),
             _ => Hint::Number,
@@ -1289,6 +1294,20 @@ impl<'gc> Value<'gc> {
 
         let full_method = vtable.get_full_method(id).expect("Method should exist");
 
+        // Simple getters can be called right away. Whether they could be overridden doesn't matter,
+        // since this is the method that the receiver really has.
+        if let MethodKind::Native {
+            native_method,
+            fast_call: true,
+        } = full_method.method.method_kind()
+            && arguments.is_empty()
+            && full_method.method.signature().is_empty()
+            && !full_method.method.is_variadic()
+            && !activation.avm2().memos.is_watching()
+        {
+            return native_method(activation, *self, arguments);
+        }
+
         // Execute immediately if this method doesn't require binding
         if !full_method.method.needs_arguments_object() {
             return exec(
@@ -1523,6 +1542,19 @@ impl<'gc> Value<'gc> {
         }
     }
 
+    /// Whether it's easy to see that coercing this value to the given type wouldn't change it.
+    #[inline(always)]
+    pub fn has_type_exactly(&self, class: Class<'gc>) -> bool {
+        match self {
+            Value::Integer(_) => class.is_builtin_int(),
+            Value::Number(_) => class.is_builtin_number(),
+            Value::Bool(_) => class.is_builtin_boolean(),
+            Value::String(_) => class.is_builtin_string(),
+            Value::Object(object) => object.instance_class() == class,
+            Value::Undefined | Value::Null => false,
+        }
+    }
+
     /// Coerce the value to another value by type name.
     ///
     /// This function implements a handful of coercion rules that appear to be
@@ -1723,7 +1755,7 @@ impl<'gc> Value<'gc> {
         let type_proto = if let Some(class_object) = class_or_function_object.as_class_object() {
             Some(class_object.prototype())
         } else if let Some(function_object) = class_or_function_object.as_function_object() {
-            function_object.prototype()
+            function_object.used_prototype()
         } else {
             panic!("Object must be either ClassObject or FunctionObject")
         };
@@ -1767,6 +1799,22 @@ impl<'gc> Value<'gc> {
                 }
             }
             _ => false,
+        }
+    }
+
+    /// Determine if two values are equal to each other, if they are of types for
+    /// which that's easy to tell, and doesn't depend on the kind of equality.
+    #[inline]
+    pub fn simple_eq(self, other: Value<'gc>) -> Option<bool> {
+        match (self, other) {
+            (Value::Integer(a), Value::Integer(b)) => Some(a == b),
+            (Value::Integer(a), Value::Number(b)) => Some(a as f64 == b),
+            (Value::Number(a), Value::Integer(b)) => Some(a == b as f64),
+            (Value::Number(a), Value::Number(b)) => Some(a == b),
+            (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+            (Value::String(a), Value::String(b)) => Some(a == b),
+            (Value::String(_), Value::Null) | (Value::Null, Value::String(_)) => Some(false),
+            _ => None,
         }
     }
 

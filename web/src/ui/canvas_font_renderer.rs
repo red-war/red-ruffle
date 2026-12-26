@@ -1,4 +1,6 @@
 use js_sys::JSON;
+use js_sys::Object;
+use js_sys::Reflect;
 use ruffle_core::font::FontAtlases;
 use ruffle_core::font::FontMetrics;
 use ruffle_core::font::FontRenderer;
@@ -40,7 +42,12 @@ impl CanvasFontRenderer {
 
         let canvas = OffscreenCanvas::new(1, 1)?;
 
-        let ctx = canvas.get_context("2d")?.expect("2d context");
+        // Each glyph is read back right after it is drawn, which is slow if the GPU draws it.
+        let options = Object::new();
+        Reflect::set(&options, &"willReadFrequently".into(), &true.into())?;
+        let ctx = canvas
+            .get_context_with_context_options("2d", &options)?
+            .expect("2d context");
         let ctx = ctx
             .dyn_into::<OffscreenCanvasRenderingContext2d>()
             .map_err(|err| JsValue::from_str(&format!("Not a 2d context: {err:?}")))?;
@@ -146,7 +153,23 @@ impl CanvasFontRenderer {
         Ok(Glyph::from_atlas(character, atlas_glyph, advance))
     }
 
+    /// Chinese, Japanese and Korean characters, which all take up the same space.
+    fn is_cjk(character: char) -> bool {
+        matches!(
+            character,
+            '\u{2E80}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{FE30}'..='\u{FE4F}'
+                | '\u{FF00}'..='\u{FFEF}'
+        )
+    }
+
     fn calculate_kerning_internal(&self, left: char, right: char) -> Result<Twips, JsValue> {
+        if Self::is_cjk(left) || Self::is_cjk(right) {
+            return Ok(Twips::ZERO);
+        }
+
         let left_width = self.calculate_width(&left.to_string())?;
         let right_width = self.calculate_width(&right.to_string())?;
         let both_width = self.calculate_width(&format!("{left}{right}"))?;

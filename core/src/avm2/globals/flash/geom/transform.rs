@@ -48,7 +48,7 @@ pub fn set_color_transform<'gc>(
     dobj.set_color_transform(ct);
     dobj.set_transformed_by_script(true);
     if let Some(parent) = dobj.parent() {
-        parent.invalidate_cached_bitmap();
+        parent.check_cached_bitmap();
     }
     Ok(Value::Undefined)
 }
@@ -87,7 +87,7 @@ pub fn set_matrix<'gc>(
     if let Some(parent) = dobj.parent() {
         // Self-transform changes are automatically handled,
         // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-        parent.invalidate_cached_bitmap();
+        parent.check_cached_bitmap();
     }
     dobj.base().set_has_matrix3d_stub(false);
     Ok(Value::Undefined)

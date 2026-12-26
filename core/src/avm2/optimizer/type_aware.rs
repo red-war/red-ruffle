@@ -11,10 +11,11 @@ use crate::avm2::property::Property;
 use crate::avm2::verify::Exception;
 use crate::avm2::vtable::VTable;
 use crate::avm2::{Activation, Class, Error};
+use crate::context::UpdateContext;
 
+use fnv::{FnvHashMap, FnvHashSet};
 use gc_arena::Gc;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ConstantValue {
@@ -88,14 +89,17 @@ impl<'gc> OptValue<'gc> {
         }
     }
 
-    pub fn vtable(self) -> Option<VTable<'gc>> {
-        self.class.filter(|c| !c.is_interface()).map(|c| c.vtable())
+    pub fn vtable(self, context: &UpdateContext<'gc>) -> Option<VTable<'gc>> {
+        self.vtable_and_class(context).map(|(vtable, _)| vtable)
     }
 
-    pub fn vtable_and_class(self) -> Option<(VTable<'gc>, Class<'gc>)> {
+    pub fn vtable_and_class(
+        self,
+        context: &UpdateContext<'gc>,
+    ) -> Option<(VTable<'gc>, Class<'gc>)> {
         self.class
             .filter(|c| !c.is_interface())
-            .map(|c| (c.vtable(), c))
+            .map(|c| (c.vtable(context), c))
     }
 
     pub fn is_null(self) -> bool {
@@ -584,6 +588,19 @@ impl<'gc> AbstractState<'gc> {
     }
 }
 
+/// What to go through the ops for.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Checks all of the code, even what can never be run.
+    Verify,
+
+    /// Finds out what's known about the values wherever the code really gets to.
+    Analyze,
+
+    /// Changes the ops, going by the last one of the other passes.
+    Optimize,
+}
+
 // this is unfortunate, but way more convenient than grabbing types from Activation
 struct Types<'gc> {
     pub object: Class<'gc>,
@@ -612,7 +629,7 @@ pub fn type_aware_optimize<'gc>(
     code_slice: &[Cell<Op<'gc>>],
     method_exceptions: &mut [Exception<'gc>],
     resolved_parameters: &[ResolvedParamConfig<'gc>],
-    jump_targets: &mut HashSet<usize>,
+    jump_targets: &mut FnvHashSet<usize>,
     sets_local_0: bool,
 ) -> Result<(), Error<'gc>> {
     let (block_list, op_index_to_block_index_table) = assemble_blocks(code_slice, jump_targets);
@@ -681,39 +698,30 @@ pub fn type_aware_optimize<'gc>(
     };
 
     // A Vec holding lists of possible abstract states, indexed by block index
-    let mut abstract_states: Vec<Option<AbstractState<'gc>>> = vec![None; block_list.len()];
+    let mut abstract_states: Vec<Option<AbstractState<'gc>>> = Vec::new();
 
-    abstract_states[0] = Some(entry_state);
+    let mut worklist = Vec::new();
+    let mut has_known_conditions = false;
+    let is_optimized = activation.avm2().optimizer_settings().early_binding_enabled;
+    for pass in [Pass::Verify, Pass::Analyze] {
+        if pass == Pass::Analyze && !(is_optimized && has_known_conditions) {
+            // This wouldn't make any difference
+            break;
+        }
 
-    // Block #0 is the entry block
-    let mut worklist = vec![0];
-    while let Some(block_idx) = worklist.pop() {
-        let block = &block_list[block_idx];
+        abstract_states.clear();
+        abstract_states.resize(block_list.len(), None);
+        abstract_states[0] = Some(entry_state.clone());
 
-        let block_entry_state = abstract_states[block_idx]
-            .clone()
-            .expect("Entry state not found");
+        // Block #0 is the entry block
+        worklist.push(0);
+        while let Some(block_idx) = worklist.pop() {
+            let block = &block_list[block_idx];
 
-        abstract_interpret_ops(
-            activation,
-            block.start_index,
-            block.ops,
-            block_entry_state,
-            &mut abstract_states,
-            &types,
-            &op_index_to_block_index_table,
-            method_exceptions,
-            sets_local_0,
-            &mut worklist,
-            false,
-        )?;
-    }
+            let block_entry_state = abstract_states[block_idx]
+                .clone()
+                .expect("Entry state not found");
 
-    if activation.avm2().optimizer_settings().early_binding_enabled {
-        // Now run through the ops and actually optimize them
-        for (i, block) in block_list.iter().enumerate() {
-            // todo: don't need to clone here
-            let block_entry_state = abstract_states[i].clone().expect("Entry state not found");
             abstract_interpret_ops(
                 activation,
                 block.start_index,
@@ -725,7 +733,34 @@ pub fn type_aware_optimize<'gc>(
                 method_exceptions,
                 sets_local_0,
                 &mut worklist,
-                true,
+                pass,
+                &mut has_known_conditions,
+            )?;
+        }
+    }
+
+    if is_optimized {
+        // Now run through the ops and actually optimize them
+        for (i, block) in block_list.iter().enumerate() {
+            // todo: don't need to clone here
+            let Some(block_entry_state) = abstract_states[i].clone() else {
+                // The code never gets here
+                clear_ops(block.ops);
+                continue;
+            };
+            abstract_interpret_ops(
+                activation,
+                block.start_index,
+                block.ops,
+                block_entry_state,
+                &mut abstract_states,
+                &types,
+                &op_index_to_block_index_table,
+                method_exceptions,
+                sets_local_0,
+                &mut worklist,
+                Pass::Optimize,
+                &mut has_known_conditions,
             )?;
         }
     }
@@ -738,12 +773,19 @@ pub fn type_aware_optimize<'gc>(
     Ok(())
 }
 
+/// Has the given ops not do anything any more.
+fn clear_ops(ops: &[Cell<Op<'_>>]) {
+    for op in ops {
+        op.set(Op::Nop);
+    }
+}
+
 fn process_jump<'gc>(
     activation: &mut Activation<'_, 'gc>,
     target: usize,
     abstract_states: &mut [Option<AbstractState<'gc>>],
     current_state: &AbstractStateRef<'_, 'gc>,
-    op_index_to_block_index_table: &HashMap<usize, usize>,
+    op_index_to_block_index_table: &FnvHashMap<usize, usize>,
     worklist: &mut Vec<usize>,
     do_optimize: bool,
 ) -> Result<(), Error<'gc>> {
@@ -782,12 +824,14 @@ fn abstract_interpret_ops<'gc>(
     initial_state: AbstractState<'gc>,
     abstract_states: &mut [Option<AbstractState<'gc>>],
     types: &Types<'gc>,
-    op_index_to_block_index_table: &HashMap<usize, usize>,
+    op_index_to_block_index_table: &FnvHashMap<usize, usize>,
     method_exceptions: &[Exception<'gc>],
     sets_local_0: bool,
     worklist: &mut Vec<usize>,
-    do_optimize: bool,
+    pass: Pass,
+    has_known_conditions: &mut bool,
 ) -> Result<(), Error<'gc>> {
+    let do_optimize = pass == Pass::Optimize;
     let mut locals = initial_state.locals;
     let mut stack = initial_state.stack;
     let mut scope_stack = initial_state.scope_stack;
@@ -1340,7 +1384,7 @@ fn abstract_interpret_ops<'gc>(
                             stack_push_done = true;
                             stack.push_any(activation)?;
                             break;
-                        } else if let Some(vtable) = value.vtable() {
+                        } else if let Some(vtable) = value.vtable(activation.context) {
                             // NOTE: There is a subtle issue with this logic;
                             // if pushing an object of type `Subclass` that was
                             // declared to be of type `Superclass` with a coerce,
@@ -1463,7 +1507,7 @@ fn abstract_interpret_ops<'gc>(
                 let stack_value = stack.pop(activation)?;
 
                 // The value must have a vtable
-                let Some((vtable, class)) = stack_value.vtable_and_class() else {
+                let Some((vtable, class)) = stack_value.vtable_and_class(activation.context) else {
                     return Err(make_error_1051(activation));
                 };
 
@@ -1494,7 +1538,7 @@ fn abstract_interpret_ops<'gc>(
                 let stack_value = stack.pop(activation)?;
 
                 // The value must have a vtable
-                let Some((vtable, class)) = stack_value.vtable_and_class() else {
+                let Some((vtable, class)) = stack_value.vtable_and_class(activation.context) else {
                     return Err(make_error_1051(activation));
                 };
 
@@ -1608,7 +1652,7 @@ fn abstract_interpret_ops<'gc>(
                 stack.pop_for_multiname(activation, multiname)?;
                 let stack_value = stack.pop(activation)?;
                 if !multiname.has_lazy_component()
-                    && let Some(vtable) = stack_value.vtable()
+                    && let Some(vtable) = stack_value.vtable(activation.context)
                 {
                     match vtable.get_trait(&multiname) {
                         Some(Property::Slot { slot_id } | Property::ConstSlot { slot_id }) => {
@@ -1665,7 +1709,7 @@ fn abstract_interpret_ops<'gc>(
                 let set_value = stack.pop(activation)?;
 
                 let stack_value = stack.pop(activation)?;
-                if let Some(vtable) = stack_value.vtable() {
+                if let Some(vtable) = stack_value.vtable(activation.context) {
                     match vtable.get_trait(&multiname) {
                         Some(Property::Slot { slot_id }) => {
                             // If the set value's type is the same as the type of the slot,
@@ -1784,7 +1828,7 @@ fn abstract_interpret_ops<'gc>(
                 let stack_value = stack.pop(activation)?;
 
                 if !multiname.has_lazy_component()
-                    && let Some(vtable) = stack_value.vtable()
+                    && let Some(vtable) = stack_value.vtable(activation.context)
                     && let Some(Property::Slot { slot_id } | Property::ConstSlot { slot_id }) =
                         vtable.get_trait(&multiname)
                 {
@@ -2096,12 +2140,12 @@ fn abstract_interpret_ops<'gc>(
             Op::IfTrue { offset } => {
                 let stack_value = stack.pop(activation)?;
 
-                if stack_value.known_falsey() {
-                    // We know the branch will never be taken
+                let is_never_taken = stack_value.known_falsey();
+                let is_always_taken = !is_never_taken && stack_value.known_truthy();
+                *has_known_conditions |= is_never_taken || is_always_taken;
+                if is_never_taken && pass != Pass::Verify {
                     optimize_op_to!(Op::Pop);
-                } else if stack_value.known_truthy() {
-                    // We know the branch will always be taken
-                    optimize_op_to!(Op::PopJump { offset });
+                    continue;
                 }
 
                 let current_state = AbstractStateRef {
@@ -2118,16 +2162,24 @@ fn abstract_interpret_ops<'gc>(
                     worklist,
                     do_optimize,
                 )?;
+
+                if is_always_taken && pass != Pass::Verify {
+                    if do_optimize {
+                        op.set(Op::PopJump { offset });
+                        clear_ops(&ops[i + 1..]);
+                    }
+                    return Ok(());
+                }
             }
             Op::IfFalse { offset } => {
                 let stack_value = stack.pop(activation)?;
 
-                if stack_value.known_truthy() {
-                    // We know the branch will never be taken
+                let is_never_taken = stack_value.known_truthy();
+                let is_always_taken = !is_never_taken && stack_value.known_falsey();
+                *has_known_conditions |= is_never_taken || is_always_taken;
+                if is_never_taken && pass != Pass::Verify {
                     optimize_op_to!(Op::Pop);
-                } else if stack_value.known_falsey() {
-                    // We know the branch will always be taken
-                    optimize_op_to!(Op::PopJump { offset });
+                    continue;
                 }
 
                 let current_state = AbstractStateRef {
@@ -2144,6 +2196,14 @@ fn abstract_interpret_ops<'gc>(
                     worklist,
                     do_optimize,
                 )?;
+
+                if is_always_taken && pass != Pass::Verify {
+                    if do_optimize {
+                        op.set(Op::PopJump { offset });
+                        clear_ops(&ops[i + 1..]);
+                    }
+                    return Ok(());
+                }
             }
             Op::LookupSwitch(lookup_switch) => {
                 let value = stack.pop(activation)?;
@@ -2188,6 +2248,7 @@ fn abstract_interpret_ops<'gc>(
             | Op::CoerceUSwapPop
             | Op::ConstructSlot { .. }
             | Op::GetScriptGlobals { .. }
+            | Op::HasNext2Where { .. }
             | Op::PopJump { .. }
             | Op::SetSlotCoerceI { .. }
             | Op::SetSlotNoCoerce { .. } => unreachable!("Custom ops should not be encountered"),
@@ -2272,7 +2333,7 @@ fn optimize_get_property<'gc>(
     multiname: Gc<'gc, Multiname<'gc>>,
     stack_value: OptValue<'gc>,
 ) -> Result<Option<(Op<'gc>, Option<Class<'gc>>)>, Error<'gc>> {
-    if let Some(vtable) = stack_value.vtable() {
+    if let Some(vtable) = stack_value.vtable(activation.context) {
         match vtable.get_trait(&multiname) {
             Some(Property::Slot { slot_id } | Property::ConstSlot { slot_id }) => {
                 let mut value_class = vtable.slot_class(slot_id).expect("Slot should exist");
@@ -2328,7 +2389,7 @@ fn optimize_call_property<'gc>(
 ) -> Result<Option<(Op<'gc>, Option<Class<'gc>>)>, Error<'gc>> {
     let num_args = passed_args.len() as u32;
 
-    if let Some(vtable) = stack_value.vtable() {
+    if let Some(vtable) = stack_value.vtable(activation.context) {
         match vtable.get_trait(&multiname) {
             Some(Property::Method { disp_id }) => {
                 let method = vtable.get_method(disp_id).expect("Method should exist");
@@ -2396,12 +2457,12 @@ fn optimize_call_property<'gc>(
     Ok(None)
 }
 
-fn recalculate_jump_targets<'gc>(
+pub fn recalculate_jump_targets<'gc>(
     ops: &[Cell<Op<'gc>>],
     exceptions: &[Exception<'gc>],
-    jump_targets: &mut HashSet<usize>,
+    jump_targets: &mut FnvHashSet<usize>,
 ) {
-    *jump_targets = HashSet::with_capacity(jump_targets.len());
+    *jump_targets = FnvHashSet::with_capacity_and_hasher(jump_targets.len(), Default::default());
 
     for exception in exceptions {
         jump_targets.insert(exception.target_offset);

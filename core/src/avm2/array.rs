@@ -136,6 +136,14 @@ impl<'gc> ArrayStorage<'gc> {
         }
     }
 
+    /// All values of a dense array, with `None` for its holes.
+    pub fn as_dense(&self) -> Option<&[Option<Value<'gc>>]> {
+        match self {
+            ArrayStorage::Dense { storage, .. } => Some(storage),
+            ArrayStorage::Sparse { .. } => None,
+        }
+    }
+
     /// Get the next index after the given index that contains a value.
     pub fn get_next_enumerant(&self, last_index: usize) -> Option<usize> {
         match &self {

@@ -282,6 +282,34 @@ impl Drawing {
         }
     }
 
+    /// Whether this is a rectangle with a single color.
+    pub fn is_plain_rectangle(&self) -> bool {
+        let mut fills = self.current_fill.iter().collect::<Vec<_>>();
+        for path in &self.paths {
+            match path {
+                DrawingPath::Fill(fill) => fills.push(fill),
+                DrawingPath::Line(_) => return false,
+            }
+        }
+        let [fill] = fills[..] else { return false };
+        let mut cursor = Point::ZERO;
+        let mut edges = 0;
+        matches!(fill.style, FillStyle::Color(_))
+            && self.current_line.is_none()
+            && self.pending_lines.is_empty()
+            && fill.commands.iter().all(|command| {
+                let start = std::mem::replace(&mut cursor, command.end_point());
+                match command {
+                    DrawCommand::MoveTo(_) => true,
+                    DrawCommand::LineTo(end) => {
+                        edges += 1;
+                        edges <= 4 && (start.x == end.x || start.y == end.y)
+                    }
+                    _ => false,
+                }
+            })
+    }
+
     pub fn hit_test(
         &self,
         point: Point<Twips>,

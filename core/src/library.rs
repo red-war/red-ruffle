@@ -1,12 +1,14 @@
 use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
 use crate::backend::audio::SoundHandle;
+use crate::bitmap::bitmap_data::BitmapRawDataWeak;
 use crate::character::Character;
 use crate::display_object::{Bitmap, DisplayObject, Graphic, MorphShape, Text};
+use crate::ephemerons::{EphemeronMap, Key, Visitor};
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovie, SwfSlice};
-use gc_arena::{Collect, Mutation};
+use gc_arena::{Collect, Finalization, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::BitmapHandle;
 use ruffle_wstr::{WStr, WString};
@@ -28,7 +30,19 @@ struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
 pub struct Avm2ClassRegistry<'gc> {
     /// A list of AVM2 class objects and the character IDs they are expected to
     /// instantiate.
-    class_map: HashMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
+    class_map: EphemeronMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
+}
+
+impl<'gc> Key<'gc> for Avm2Class<'gc> {
+    fn is_dead(self, fc: &Finalization<'gc>) -> bool {
+        self.is_dead(fc)
+    }
+}
+
+impl<'gc> Key<'gc> for SwfMovie<'gc> {
+    fn is_dead(self, fc: &Finalization<'gc>) -> bool {
+        self.is_dead(fc)
+    }
 }
 
 impl Default for Avm2ClassRegistry<'_> {
@@ -40,7 +54,7 @@ impl Default for Avm2ClassRegistry<'_> {
 impl<'gc> Avm2ClassRegistry<'gc> {
     pub fn new() -> Self {
         Self {
-            class_map: HashMap::new(),
+            class_map: Default::default(),
         }
     }
 
@@ -49,7 +63,7 @@ impl<'gc> Avm2ClassRegistry<'gc> {
     /// A value of `None` indicates that this AVM2 class is not associated with
     /// a library symbol.
     pub fn class_symbol(&self, class_def: Avm2Class<'gc>) -> Option<(SwfMovie<'gc>, CharacterId)> {
-        match self.class_map.get(&class_def) {
+        match self.class_map.get(class_def) {
             Some(MovieSymbol(movie, symbol)) => Some((*movie, *symbol)),
             None => None,
         }
@@ -62,7 +76,7 @@ impl<'gc> Avm2ClassRegistry<'gc> {
         movie: SwfMovie<'gc>,
         symbol: CharacterId,
     ) {
-        if let Some(old) = self.class_map.get(&class_def) {
+        if let Some(old) = self.class_map.get(class_def) {
             if SwfMovie::ptr_eq(&movie, &old.0) && symbol != old.1 {
                 // Flash player actually allows using the same class in multiple SymbolClass
                 // entries in the same swf, with *different* symbol ids. Whichever one
@@ -83,7 +97,8 @@ impl<'gc> Avm2ClassRegistry<'gc> {
             // instantiates the clip on the timeline.
             return;
         }
-        self.class_map.insert(class_def, MovieSymbol(movie, symbol));
+        self.class_map
+            .get_or_insert_with(class_def, || MovieSymbol(movie, symbol));
     }
 }
 
@@ -242,8 +257,7 @@ impl<'gc> MovieLibrary<'gc> {
         match character {
             Character::Bitmap(bitmap) => {
                 let avm2_class = bitmap.avm2_class();
-                let bitmap = bitmap.compressed().decode().unwrap();
-                let bitmap = Bitmap::new(mc, id, bitmap, self.swf);
+                let bitmap = Bitmap::new(mc, id, bitmap.compressed(), self.swf);
                 bitmap.set_avm2_bitmapdata_class(mc, avm2_class);
                 Some(bitmap.instantiate(mc).into())
             }
@@ -375,36 +389,12 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
     }
 }
 
-#[derive(Collect)]
-#[collect(no_drop)]
-struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
-
-impl<'gc> MovieLibraries<'gc> {
-    fn new() -> Self {
-        Self(HashMap::new())
-    }
-
-    fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
-        self.0.get(&key)
-    }
-
-    fn get_or_insert_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
-        self.0
-            .entry(movie)
-            .or_insert_with(|| MovieLibrary::new(movie))
-    }
-
-    fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
-        self.0.keys().copied()
-    }
-}
-
 /// Symbol library for multiple movies.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Library<'gc> {
     /// All the movie libraries.
-    movie_libraries: MovieLibraries<'gc>,
+    movie_libraries: EphemeronMap<SwfMovie<'gc>, MovieLibrary<'gc>>,
 
     /// A cache of seen device fonts.
     // TODO: Descriptors shouldn't be stored in fonts. Fonts should be a list that we iterate and ask "do you match". A font can have zero or many names.
@@ -430,12 +420,18 @@ pub struct Library<'gc> {
     /// A list of the symbols associated with specific AVM2 constructor
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
+
+    /// The bitmaps that were rendered and still have a texture.
+    bitmaps_with_texture: Vec<BitmapRawDataWeak<'gc>>,
+
+    /// The number of frames that were rendered so far.
+    frame: u32,
 }
 
 impl<'gc> Library<'gc> {
     pub fn empty() -> Self {
         Self {
-            movie_libraries: MovieLibraries::new(),
+            movie_libraries: Default::default(),
             device_fonts: Default::default(),
             global_fonts: Default::default(),
             font_lookup_cache: Default::default(),
@@ -443,7 +439,29 @@ impl<'gc> Library<'gc> {
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
+            bitmaps_with_texture: Vec::new(),
+            frame: 0,
         }
+    }
+
+    /// The number of the frame that is being rendered.
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    pub fn end_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    pub fn add_bitmap_with_texture(&mut self, bitmap: BitmapRawDataWeak<'gc>) {
+        self.bitmaps_with_texture.push(bitmap);
+    }
+
+    /// Lets go of the textures of bitmaps that weren't rendered for so many frames.
+    pub fn release_textures(&mut self, frames: u32, mc: &Mutation<'gc>) {
+        let first_frame = self.frame.saturating_sub(frames);
+        self.bitmaps_with_texture
+            .retain(|bitmap| bitmap.release_texture(first_frame, mc));
     }
 
     pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
@@ -451,11 +469,17 @@ impl<'gc> Library<'gc> {
     }
 
     pub fn library_for_movie_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
-        self.movie_libraries.get_or_insert_mut(movie)
+        self.movie_libraries
+            .get_or_insert_with(movie, || MovieLibrary::new(movie))
     }
 
     pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
-        self.movie_libraries.known_movies()
+        self.movie_libraries.keys()
+    }
+
+    pub fn visit_ephemerons(&mut self, visitor: &mut impl Visitor<'gc>) {
+        visitor.visit(&mut self.movie_libraries);
+        visitor.visit(&mut self.avm2_class_registry.class_map);
     }
 
     /// Returns the default Font implementations behind the built in names (ie `_sans`)
@@ -647,9 +671,24 @@ impl<'gc> Library<'gc> {
                 index,
             } => {
                 let descriptor = FontDescriptor::from_parts(&name, is_bold, is_italic);
-                if let Ok(font) =
+                // A backend can have the same file for many fonts. They don't need their own glyphs.
+                let known_face = self
+                    .device_fonts
+                    .0
+                    .values()
+                    .filter_map(|font| font.font_face())
+                    .find(|face| face.is_from(&data, index));
+                let font = if let Some(face) = known_face {
+                    Ok(Font::from_font_face(
+                        gc_context,
+                        descriptor,
+                        face,
+                        FontType::Device,
+                    ))
+                } else {
                     Font::from_font_file(gc_context, descriptor, data, index, FontType::Device)
-                {
+                };
+                if let Ok(font) = font {
                     let name = font.descriptor().name().to_owned();
                     tracing::debug!(
                         "Loaded new device font \"{name}\" (bold: {is_bold}, italic: {is_italic}) from file"

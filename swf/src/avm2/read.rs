@@ -36,16 +36,22 @@ impl<'a> Reader<'a> {
     }
 
     pub fn read(&mut self) -> Result<AbcFile> {
+        self.read_with(<[u8]>::to_vec)
+    }
+
+    /// Like `read`, but has `make_data` called for the data of each string and of all code. This
+    /// makes it possible to have those without copying their data.
+    pub fn read_with<D>(&mut self, make_data: impl Fn(&'a [u8]) -> D) -> Result<AbcFile<D>> {
         let minor_version = self.read_u16()?;
         let major_version = self.read_u16()?;
-        let constant_pool = self.read_constant_pool()?;
+        let constant_pool = self.read_constant_pool(&make_data)?;
 
         let mut methods = self.read_vec_with_len(Self::read_method)?;
         let metadata = self.read_vec_with_len(Self::read_metadata_entry)?;
         let instances = self.read_vec_with_len(Self::read_instance)?;
         let classes = self.read_vec(instances.len(), Self::read_class)?;
         let scripts = self.read_vec_with_len(Self::read_script)?;
-        let method_bodies = self.read_vec_with_len(Self::read_method_body)?;
+        let method_bodies = self.read_vec_with_len(|this| this.read_method_body(&make_data))?;
 
         for (body_idx, body) in method_bodies.iter().enumerate() {
             let Some(dst) = methods.get_mut(body.method.0 as usize) else {
@@ -90,11 +96,9 @@ impl<'a> Reader<'a> {
         Ok(self.read_encoded_u32()? as i32)
     }
 
-    fn read_string(&mut self) -> Result<Vec<u8>> {
+    fn read_slice_with_len(&mut self) -> Result<&'a [u8]> {
         let len = self.read_u30()?;
-        // TODO: Avoid allocating a String.
-        let s = self.read_slice(len as usize)?;
-        Ok(s.to_vec())
+        Ok(self.read_slice(len as usize)?)
     }
 
     fn read_index<T>(&mut self) -> Result<Index<T>> {
@@ -107,7 +111,12 @@ impl<'a> Reader<'a> {
         len: usize,
         mut read_elem: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
-        (0..len).map(|_| read_elem(self)).collect()
+        // Everything takes at least a byte, so a wrong length doesn't lead to a huge allocation.
+        let mut elems = Vec::with_capacity(len.min(self.input.len()));
+        for _ in 0..len {
+            elems.push(read_elem(self)?);
+        }
+        Ok(elems)
     }
 
     fn read_vec_with_len<T>(
@@ -184,7 +193,10 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_constant_pool(&mut self) -> Result<ConstantPool> {
+    fn read_constant_pool<D>(
+        &mut self,
+        make_data: impl Fn(&'a [u8]) -> D,
+    ) -> Result<ConstantPool<D>> {
         fn read_vec_with_len_sub_1<'a, T>(
             this: &mut Reader<'a>,
             read_elem: impl FnMut(&mut Reader<'a>) -> Result<T>,
@@ -197,7 +209,9 @@ impl<'a> Reader<'a> {
             ints: read_vec_with_len_sub_1(self, Self::read_i32)?,
             uints: read_vec_with_len_sub_1(self, Self::read_u30)?,
             doubles: read_vec_with_len_sub_1(self, |this| this.read_f64().map_err(Into::into))?,
-            strings: read_vec_with_len_sub_1(self, Self::read_string)?,
+            strings: read_vec_with_len_sub_1(self, |this| {
+                this.read_slice_with_len().map(&make_data)
+            })?,
             namespaces: read_vec_with_len_sub_1(self, Self::read_namespace)?,
             namespace_sets: read_vec_with_len_sub_1(self, Self::read_namespace_set)?,
             multinames: read_vec_with_len_sub_1(self, Self::read_multiname)?,
@@ -403,19 +417,14 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_method_body(&mut self) -> Result<MethodBody> {
+    fn read_method_body<D>(&mut self, make_data: impl Fn(&'a [u8]) -> D) -> Result<MethodBody<D>> {
         Ok(MethodBody {
             method: self.read_index()?,
             max_stack: self.read_u30()?,
             num_locals: self.read_u30()?,
             init_scope_depth: self.read_u30()?,
             max_scope_depth: self.read_u30()?,
-            code: {
-                // Read the code data.
-                let code_len = self.read_u30()?;
-                // TODO: Avoid allocating a Vec.
-                self.read_slice(code_len as usize)?.to_vec()
-            },
+            code: self.read_slice_with_len().map(make_data)?,
             exceptions: self.read_vec_with_len(Self::read_exception)?,
             traits: self.read_vec_with_len(Self::read_trait)?,
         })

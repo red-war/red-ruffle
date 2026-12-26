@@ -8,6 +8,7 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
+use crate::motion::{ImmediateMotion, Motion, RenderedPlace};
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -107,11 +108,28 @@ pub struct BitmapCache {
     /// The offset used to draw the final bitmap (i.e. if a filter increases the size)
     draw_offset: Point<i32>,
 
+    /// Where the final bitmap begins, relative to where the object was when it was drawn.
+    origin: Point<Twips>,
+
     /// The current contents of the cache, if any. Values are post-filters.
     bitmap: Option<BitmapInfo>,
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
+
+    /// Whether anything has happened that could have changed the contents, but often doesn't.
+    may_have_changed: bool,
+
+    /// What the contents were drawn with. This is only kept if they had to be compared before.
+    drawn_with: Option<(CommandList, Color)>,
+}
+
+/// Whether the contents of a `BitmapCache` have to be drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Redraw {
+    No,
+    IfDifferent,
+    Yes,
 }
 
 impl BitmapCache {
@@ -123,6 +141,16 @@ impl BitmapCache {
         self.matrix_a = f32::NAN;
     }
 
+    fn redraw(&self, other: &Matrix, source_width: u32, source_height: u32) -> Redraw {
+        if self.is_dirty(other, source_width, source_height) {
+            Redraw::Yes
+        } else if self.may_have_changed {
+            Redraw::IfDifferent
+        } else {
+            Redraw::No
+        }
+    }
+
     fn is_dirty(&self, other: &Matrix, source_width: u32, source_height: u32) -> bool {
         self.matrix_a != other.a
             || self.matrix_b != other.b
@@ -131,6 +159,19 @@ impl BitmapCache {
             || self.source_width != source_width
             || self.source_height != source_height
             || self.bitmap.is_none()
+    }
+
+    /// How much larger the object is now than when its contents were drawn, if nothing else is different.
+    fn stretch(&self, matrix: &Matrix) -> Option<f32> {
+        self.bitmap.as_ref()?;
+        let old = [self.matrix_a, self.matrix_b, self.matrix_c, self.matrix_d];
+        let new = [matrix.a, matrix.b, matrix.c, matrix.d];
+        let size = |values: [f32; 4]| values.iter().map(|value| value * value).sum::<f32>().sqrt();
+        // This isn't a number if the contents are out of date.
+        let scale = size(new) / size(old);
+        let tolerance = size(new) * 0.001;
+        let is_similar = |(old, new): (f32, f32)| (old * scale - new).abs() <= tolerance;
+        (scale != 1.0 && old.into_iter().zip(new).all(is_similar)).then_some(scale)
     }
 
     /// Clears any dirtiness and ensure there's an appropriately sized texture allocated
@@ -187,6 +228,7 @@ impl BitmapCache {
     /// temporarily disabled.
     fn clear(&mut self) {
         self.bitmap = None;
+        self.drawn_with = None;
     }
 
     fn bitmap(&self) -> Option<BitmapInfo> {
@@ -273,6 +315,9 @@ pub struct DisplayObjectBase<'gc> {
     perspective_projection: Cell<Option<PerspectiveProjection>>,
     tz: Cell<f64>,
 
+    /// Where this was rendered last. Only used if the renderer wants to know what moves.
+    rendered_place: Cell<RenderedPlace>,
+
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
     // when AS requests one of these properties.
@@ -349,6 +394,7 @@ impl Default for DisplayObjectBase<'_> {
             color_transform: Default::default(),
             perspective_projection: Default::default(),
             tz: Cell::new(0.0),
+            rendered_place: Default::default(),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
@@ -418,8 +464,30 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     pub fn set_matrix(&self, matrix: Matrix) {
-        self.matrix.set(matrix);
+        self.change_matrix(matrix);
         self.set_scale_rotation_cached(false);
+    }
+
+    fn change_matrix(&self, matrix: Matrix) {
+        self.matrix.set(matrix);
+        if ImmediateMotion::is_active() {
+            self.set_flag(DisplayObjectFlags::MOVED_IMMEDIATELY, true);
+        }
+    }
+
+    /// Notes that this is rendered with the given matrix, which is relative to `parent`. Returns this
+    /// place if it's not where it was in the previous frame.
+    fn note_place(&self, motion: &Motion, parent: usize, matrix: Matrix) -> Option<RenderedPlace> {
+        let is_immediate = self.contains_flag(DisplayObjectFlags::MOVED_IMMEDIATELY);
+        if is_immediate {
+            self.set_flag(DisplayObjectFlags::MOVED_IMMEDIATELY, false);
+        }
+        let place = self
+            .rendered_place
+            .get()
+            .next(motion, parent, matrix, is_immediate);
+        self.rendered_place.set(place);
+        place.has_moved().then_some(place)
     }
 
     pub fn color_transform(&self) -> ColorTransform {
@@ -450,7 +518,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         let changed = matrix.tx != x;
         matrix.tx = x;
-        self.matrix.set(matrix);
+        self.change_matrix(matrix);
         self.set_transformed_by_script(true);
         changed
     }
@@ -463,7 +531,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut matrix = self.matrix.get();
         let changed = matrix.ty != y;
         matrix.ty = y;
-        self.matrix.set(matrix);
+        self.change_matrix(matrix);
         self.set_transformed_by_script(true);
         changed
     }
@@ -551,7 +619,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.b = (scale_x * sin_x) as f32;
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
-        self.matrix.set(matrix);
+        self.change_matrix(matrix);
 
         changed
     }
@@ -629,7 +697,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         // Negate in 16.16 so -32768 stays -32768, as in FP.
         matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
         matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
-        self.matrix.set(matrix);
+        self.change_matrix(matrix);
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
@@ -701,6 +769,58 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_skip_next_enter_frame(&self, skip: bool) {
         self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
+        if skip {
+            self.clear_enter_frame_idle();
+        }
+    }
+
+    /// Whether `enter_frame` can leave out this object and its descendants.
+    pub fn enter_frame_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::ENTER_FRAME_IDLE)
+    }
+
+    /// Only call this when all children are idle as well.
+    pub fn set_enter_frame_idle(&self) {
+        self.set_flag(DisplayObjectFlags::ENTER_FRAME_IDLE, true);
+    }
+
+    pub fn clear_enter_frame_idle(&self) {
+        self.clear_idle(DisplayObjectFlags::ENTER_FRAME_IDLE);
+    }
+
+    /// Whether `construct_frame` and `run_frame_scripts` can leave out this object and its descendants.
+    pub fn construction_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::CONSTRUCTION_IDLE)
+    }
+
+    /// Only call this when all children are idle as well.
+    pub fn set_construction_idle(&self) {
+        self.set_flag(DisplayObjectFlags::CONSTRUCTION_IDLE, true);
+    }
+
+    pub fn clear_construction_idle(&self) {
+        self.clear_idle(DisplayObjectFlags::CONSTRUCTION_IDLE);
+    }
+
+    /// Makes an object that may have something to do reachable again for the walk over all objects.
+    ///
+    /// The ancestors of an object that isn't idle aren't idle either, so this can stop at the
+    /// first one like that.
+    fn clear_idle(&self, flag: DisplayObjectFlags) {
+        if !self.contains_flag(flag) {
+            return;
+        }
+        self.set_flag(flag, false);
+
+        let mut parent = self.parent();
+        while let Some(object) = parent {
+            let base = object.base();
+            if !base.contains_flag(flag) {
+                break;
+            }
+            base.set_flag(flag, false);
+            parent = base.parent();
+        }
     }
 
     fn set_avm1_removed(&self, value: bool) {
@@ -863,8 +983,26 @@ impl<'gc> DisplayObjectBase<'gc> {
         true
     }
 
+    /// Notes that the contents of the cache may have changed. Like `invalidate_cached_bitmap`, only the
+    /// first call returns `true` until this is rendered.
+    fn check_cached_bitmap(&self) -> bool {
+        // If this is drawn again anyway, then so are all of its ancestors.
+        let flags = DisplayObjectFlags::CACHE_INVALIDATED | DisplayObjectFlags::CACHE_CHECKED;
+        if self.flags.get().intersects(flags) {
+            return false;
+        }
+        if let Some(cache) = &mut *self.bitmap_cache_mut() {
+            cache.may_have_changed = true;
+        }
+        self.set_flag(DisplayObjectFlags::CACHE_CHECKED, true);
+        true
+    }
+
     fn clear_invalidate_flag(&self) {
-        self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, false);
+        self.set_flag(
+            DisplayObjectFlags::CACHE_INVALIDATED | DisplayObjectFlags::CACHE_CHECKED,
+            false,
+        );
     }
 
     fn recheck_cache_as_bitmap(&self) {
@@ -963,11 +1101,14 @@ impl BoundsMode {
 
 struct DrawCacheInfo {
     bitmap: BitmapInfo,
-    dirty: bool,
+    redraw: Redraw,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
     draw_offset: Point<i32>,
     filters: Vec<Filter>,
+
+    /// How much to stretch the bitmap, and where it began when it was drawn.
+    stretch: Option<(f32, Point<Twips>)>,
 }
 
 pub fn render_base<'gc>(
@@ -980,18 +1121,42 @@ pub fn render_base<'gc>(
         return;
     }
 
+    let outer_motion = context.motion;
     if options.apply_transform {
         let transform = this.base().transform(options.apply_matrix);
+        let parent_matrix = context.transform_stack.transform().matrix;
         context.transform_stack.push(&transform);
+        if options.apply_matrix
+            && let Some(motion) = &outer_motion
+        {
+            let parent = this.parent().map_or(0, |parent| parent.as_ptr() as usize);
+            if let Some(place) = this.base().note_place(motion, parent, transform.matrix) {
+                let mut visible_bounds = context.visible_bounds.unwrap_or_default();
+                if let Some(mask) = this.masker() {
+                    let mask_transform = mask_transform(this, mask);
+                    context.transform_stack.push(&mask_transform);
+                    visible_bounds = visible_bounds.intersection(&bounds_of_mask(mask, context));
+                    context.transform_stack.pop();
+                }
+                context.set_motion(Some(motion.moved_within(
+                    &parent_matrix,
+                    &place,
+                    &visible_bounds,
+                )));
+            }
+        }
     }
 
     let blend_mode = this.blend_mode();
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
-        Some(std::mem::take(&mut context.commands))
+        // What's blended together can't be cut off or extended one by one.
+        let sides = context.sides.take();
+        Some((std::mem::take(&mut context.commands), sides))
     } else {
         None
     };
 
+    let mut is_culled = false;
     let cache_info = if context.use_bitmap_cache && this.is_bitmap_cached() {
         let mut cache_info: Option<DrawCacheInfo> = None;
         let base_transform = context.transform_stack.transform();
@@ -1030,33 +1195,57 @@ pub fn render_base<'gc>(
                     y_max: filter_rect.y_max.to_pixels().ceil() as i32,
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
-                if cache.is_dirty(&base_transform.matrix, width, height) {
-                    cache.update(
-                        context.renderer,
-                        base_transform.matrix,
-                        width,
-                        height,
-                        filter_rect.width() as u32,
-                        filter_rect.height() as u32,
-                        draw_offset,
-                        swf_version,
-                    );
-                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
-                        bitmap,
-                        dirty: true,
-                        base_transform,
-                        bounds,
-                        draw_offset,
-                        filters,
-                    });
+
+                // An object that can't be seen may change all the time, like an animation in a part
+                // of a list that is scrolled out of view. It stays dirty until it's needed.
+                // The margin is for the pixel snapping.
+                let drawn_bounds = Rectangle {
+                    x_min: bounds.x_min + Twips::from_pixels_i32(filter_rect.x_min - 1),
+                    x_max: bounds.x_min + Twips::from_pixels_i32(filter_rect.x_max + 1),
+                    y_min: bounds.y_min + Twips::from_pixels_i32(filter_rect.y_min - 1),
+                    y_max: bounds.y_min + Twips::from_pixels_i32(filter_rect.y_max + 1),
+                };
+                if !context.is_visible(&drawn_bounds) {
+                    is_culled = true;
                 } else {
+                    let stretch = if context.stretch_bitmap_cache {
+                        cache.stretch(&base_transform.matrix)
+                    } else {
+                        None
+                    };
+                    let redraw = match stretch {
+                        Some(_) => Redraw::No,
+                        None => cache.redraw(&base_transform.matrix, width, height),
+                    };
+                    if redraw == Redraw::Yes {
+                        cache.update(
+                            context.renderer,
+                            base_transform.matrix,
+                            width,
+                            height,
+                            filter_rect.width() as u32,
+                            filter_rect.height() as u32,
+                            draw_offset,
+                            swf_version,
+                        );
+                        let matrix = base_transform.matrix;
+                        cache.origin = Point::new(
+                            bounds.x_min - matrix.tx + Twips::from_pixels_i32(draw_offset.x),
+                            bounds.y_min - matrix.ty + Twips::from_pixels_i32(draw_offset.y),
+                        );
+                    }
+                    if stretch.is_none() {
+                        cache.may_have_changed = false;
+                    }
+                    let origin = cache.origin;
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
-                        dirty: false,
+                        redraw,
                         base_transform,
                         bounds,
                         draw_offset,
                         filters,
+                        stretch: stretch.map(|scale| (scale, origin)),
                     });
                 }
             } else {
@@ -1077,7 +1266,9 @@ pub fn render_base<'gc>(
     };
 
     // We can't hold `cache` (which will hold `base`), so this is split up
-    if let Some(cache_info) = cache_info {
+    if is_culled {
+        // Off-screen; culled
+    } else if let Some(cache_info) = cache_info {
         // In order to render an object to a texture, we need to draw its entire bounds.
         // Calculate the offset from tx/ty in order to accommodate any drawings that extend the bounds
         // negatively
@@ -1086,7 +1277,7 @@ pub fn render_base<'gc>(
         let offset_y = cache_info.bounds.y_min - cache_info.base_transform.matrix.ty
             + Twips::from_pixels_i32(cache_info.draw_offset.y);
 
-        if cache_info.dirty {
+        if cache_info.redraw != Redraw::No {
             let mut transform_stack = TransformStack::new();
             transform_stack.push(&Transform {
                 color_transform: Default::default(),
@@ -1106,19 +1297,51 @@ pub fn render_base<'gc>(
                 library: context.library,
                 ui: context.ui,
                 transform_stack: &mut transform_stack,
-                is_offscreen: true,
+                visible_bounds: None,
+                sides: None,
+                motion: None,
                 use_bitmap_cache: true,
+                stretch_bitmap_cache: false,
                 stage: context.stage,
                 player_runtime: context.player_runtime,
             };
+            let earlier_draws = offscreen_context.cache_draws.len();
             this.render_self(&mut offscreen_context);
-            offscreen_context.cache_draws.push(BitmapCacheEntry {
-                handle: cache_info.bitmap.handle.clone(),
-                commands: offscreen_context.commands,
-                clear: this.opaque_background().unwrap_or_default(),
-                filters: cache_info.filters,
-            });
+
+            let commands = offscreen_context.commands;
+            let clear = this.opaque_background().unwrap_or_default();
+            let mut is_different = true;
+            if let Some(cache) = &mut *this.base().bitmap_cache_mut() {
+                if cache_info.redraw == Redraw::Yes {
+                    cache.drawn_with = None;
+                } else {
+                    let drawn_with = Some((commands.clone(), clear));
+                    // The commands look the same if they use another cache with new contents.
+                    is_different =
+                        context.cache_draws.len() > earlier_draws || cache.drawn_with != drawn_with;
+                    cache.drawn_with = drawn_with;
+                }
+            }
+            if is_different {
+                context.cache_draws.push(BitmapCacheEntry {
+                    handle: cache_info.bitmap.handle.clone(),
+                    commands,
+                    clear,
+                    filters: cache_info.filters,
+                });
+            }
         }
+
+        let (scale, offset_x, offset_y, snapping) = match cache_info.stretch {
+            Some((scale, origin)) => {
+                let stretched =
+                    |offset: Twips| Twips::from_pixels(offset.to_pixels() * f64::from(scale));
+                let (x, y) = (stretched(origin.x), stretched(origin.y));
+                (scale, x, y, PixelSnapping::Never)
+            }
+            // cacheAsBitmap forces pixel snapping
+            None => (1.0, offset_x, offset_y, PixelSnapping::Always),
+        };
 
         // When rendering it back, ensure we're only keeping the translation - scale/rotation is within the image already
         apply_standard_mask_and_scroll(
@@ -1130,6 +1353,8 @@ pub fn render_base<'gc>(
                     cache_info.bitmap.handle,
                     Transform {
                         matrix: Matrix {
+                            a: scale,
+                            d: scale,
                             tx: context.transform_stack.transform().matrix.tx + offset_x,
                             ty: context.transform_stack.transform().matrix.ty + offset_y,
                             ..Default::default()
@@ -1139,7 +1364,7 @@ pub fn render_base<'gc>(
                         tz: cache_info.base_transform.tz,
                     },
                     true,
-                    PixelSnapping::Always, // cacheAsBitmap forces pixel snapping
+                    snapping,
                     region,
                 )
             },
@@ -1166,8 +1391,9 @@ pub fn render_base<'gc>(
         );
     }
 
-    if let Some(original_commands) = original_commands {
+    if let Some((original_commands, sides)) = original_commands {
         let sub_commands = std::mem::replace(&mut context.commands, original_commands);
+        context.sides = sides;
         // If there's nothing to draw, throw away the blend entirely.
         if !sub_commands.is_empty() {
             let render_blend_mode = if let ExtendedBlendMode::Shader = blend_mode {
@@ -1189,6 +1415,43 @@ pub fn render_base<'gc>(
     if options.apply_transform {
         context.transform_stack.pop();
     }
+    context.set_motion(outer_motion);
+}
+
+/// A mask doesn't move along with what it's for, so this is needed before it's rendered. The transform
+/// has to be the one of the mask.
+fn set_motion_of_mask<'gc>(mask: DisplayObject<'gc>, context: &mut RenderContext<'_, 'gc>) {
+    /// Stands for the whole picture.
+    const PICTURE: usize = usize::MAX;
+
+    if let Some(motion) = &context.motion {
+        let matrix = context.transform_stack.transform().matrix;
+        let motion = match mask.base().note_place(motion, PICTURE, matrix) {
+            Some(place) => motion.moved_on_its_own(&place, &bounds_of_mask(mask, context)),
+            None => motion.unmoved(),
+        };
+        context.set_motion(Some(motion));
+    }
+}
+
+/// How to get from an object to its mask, which can be anywhere else.
+fn mask_transform<'gc>(this: DisplayObject<'gc>, mask: DisplayObject<'gc>) -> Transform {
+    Transform {
+        matrix: this.global_to_local_matrix().unwrap_or_default() * mask.local_to_global_matrix(),
+        ..Default::default()
+    }
+}
+
+/// The part of the picture that a mask shows, if the current transform is that of the mask.
+fn bounds_of_mask<'gc>(
+    mask: DisplayObject<'gc>,
+    context: &RenderContext<'_, 'gc>,
+) -> Rectangle<Twips> {
+    mask.render_bounds_with_transform(
+        &context.transform_stack.transform().matrix,
+        false,
+        &context.stage.view_matrix(),
+    )
 }
 
 /// This applies the **standard** method of `mask` and `scrollRect`.
@@ -1228,6 +1491,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         });
     }
 
+    let motion = context.motion;
+    let outer_bounds = context.visible_bounds;
+    let mut visible_bounds = outer_bounds;
     let mask = this.get_render_mask();
     let mut mask_transform = ruffle_render::transform::Transform::default();
     if let RenderMask::Stencil(m) | RenderMask::Alpha(m) = mask {
@@ -1239,7 +1505,12 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     if let RenderMask::Stencil(m) = mask {
         context.commands.push_mask();
         context.transform_stack.push(&mask_transform);
+        set_motion_of_mask(m, context);
         m.render_self(context);
+        context.set_motion(motion);
+        if let Some(visible) = &mut visible_bounds {
+            *visible = visible.intersection(&bounds_of_mask(m, context));
+        }
         context.transform_stack.pop();
         context.commands.activate_mask();
     }
@@ -1260,7 +1531,17 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
         // The color doesn't matter, as this is a mask.
         context.commands.draw_rect(Color::WHITE, rect_mat);
         context.commands.activate_mask();
+        if let Some(visible) = &mut visible_bounds {
+            let unit = Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::ONE_PX,
+                y_min: Twips::ZERO,
+                y_max: Twips::ONE_PX,
+            };
+            *visible = visible.intersection(&(rect_mat * unit));
+        }
     }
+    context.visible_bounds = visible_bounds;
 
     if let RenderMask::Alpha(m) = mask {
         let original_commands = std::mem::take(&mut context.commands);
@@ -1275,7 +1556,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
             apply_matrix: false,
             ..Default::default()
         };
+        set_motion_of_mask(m, context);
         m.render_with_options(context, options);
+        context.set_motion(motion);
         context.transform_stack.pop();
 
         let mask_commands = std::mem::replace(&mut context.commands, original_commands);
@@ -1286,6 +1569,7 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     } else {
         draw(context);
     }
+    context.visible_bounds = outer_bounds;
 
     if let Some(rect_mat) = scroll_rect_matrix {
         // Draw the rectangle again after deactivating the mask,
@@ -1298,7 +1582,9 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     if let RenderMask::Stencil(m) = mask {
         context.commands.deactivate_mask();
         context.transform_stack.push(&mask_transform);
+        set_motion_of_mask(m, context);
         m.render_self(context);
+        context.set_motion(motion);
         context.transform_stack.pop();
         context.commands.pop_mask();
     }
@@ -1516,7 +1802,7 @@ pub trait TDisplayObject<'gc>:
         {
             // Self-transform changes are automatically handled,
             // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -1625,7 +1911,7 @@ pub trait TDisplayObject<'gc>:
         {
             // Self-transform changes are automatically handled,
             // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -1644,7 +1930,7 @@ pub trait TDisplayObject<'gc>:
         {
             // Self-transform changes are automatically handled,
             // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -1663,7 +1949,7 @@ pub trait TDisplayObject<'gc>:
         {
             // Self-transform changes are automatically handled,
             // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -1686,7 +1972,7 @@ pub trait TDisplayObject<'gc>:
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap();
+                parent.check_cached_bitmap();
             }
         }
     }
@@ -1710,7 +1996,7 @@ pub trait TDisplayObject<'gc>:
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap();
+                parent.check_cached_bitmap();
             }
         }
     }
@@ -1734,7 +2020,7 @@ pub trait TDisplayObject<'gc>:
             if let Some(parent) = self.parent() {
                 // Self-transform changes are automatically handled,
                 // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                parent.invalidate_cached_bitmap();
+                parent.check_cached_bitmap();
             }
         }
     }
@@ -1866,7 +2152,7 @@ pub trait TDisplayObject<'gc>:
             && let Some(parent) = self.parent()
         {
             // Self-transform changes are automatically handled
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -1964,6 +2250,15 @@ pub trait TDisplayObject<'gc>:
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
         let parent_removed = had_parent && parent.is_none();
 
+        if let Some(parent) = parent {
+            if !self.base().enter_frame_idle() {
+                parent.base().clear_enter_frame_idle();
+            }
+            if !self.base().construction_idle() {
+                parent.base().clear_construction_idle();
+            }
+        }
+
         if parent_removed {
             if let Some(int) = self.as_interactive() {
                 int.drop_focus(context);
@@ -2018,7 +2313,7 @@ pub trait TDisplayObject<'gc>:
             }
             if let Some(parent) = self.parent() {
                 // Masks are natively handled by cacheAsBitmap - don't invalidate self, only parents
-                parent.invalidate_cached_bitmap();
+                parent.check_cached_bitmap();
             }
         }
         DisplayObjectBase::set_masker(Gc::write(mc, self.base()), node);
@@ -2041,7 +2336,7 @@ pub trait TDisplayObject<'gc>:
             if let Some(old_maskee) = old_maskee {
                 old_maskee.set_masker(mc, None, false);
             }
-            self.invalidate_cached_bitmap();
+            self.check_cached_bitmap();
         }
         DisplayObjectBase::set_maskee(Gc::write(mc, self.base()), node);
     }
@@ -2086,7 +2381,7 @@ pub trait TDisplayObject<'gc>:
 
         // Scroll rect is natively handled by cacheAsBitmap - don't invalidate self, only parents
         if let Some(parent) = self.parent() {
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -2140,7 +2435,7 @@ pub trait TDisplayObject<'gc>:
             && let Some(parent) = self.parent()
         {
             // We don't need to invalidate ourselves, we're just toggling if the bitmap is rendered.
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
 
         if !value && let Some(int) = self.as_interactive() {
@@ -2177,7 +2472,7 @@ pub trait TDisplayObject<'gc>:
 
             // Note that Flash does not always invalidate on changing the blend mode;
             // but that's a bug we don't need to copy :)
-            parent.invalidate_cached_bitmap();
+            parent.check_cached_bitmap();
         }
     }
 
@@ -2388,7 +2683,9 @@ pub trait TDisplayObject<'gc>:
     /// Run any start-of-frame actions for this display object.
     ///
     /// When fired on `Stage`, this also emits the AVM2 `enterFrame` broadcast.
-    fn enter_frame(self, _context: &mut UpdateContext<'gc>) {}
+    fn enter_frame(self, _context: &mut UpdateContext<'gc>) {
+        self.base().set_enter_frame_idle();
+    }
 
     /// Construct all display objects that the timeline indicates should exist
     /// this frame, and their children.
@@ -2495,10 +2792,19 @@ pub trait TDisplayObject<'gc>:
 
     /// Run any frame scripts (if they exist and this object needs to run them).
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        let mut idle = self.object2().is_some() || !self.movie().is_action_script_3();
         if let Some(container) = self.as_container() {
             for child in container.iter_render_list() {
-                child.run_frame_scripts(context);
+                if !child.base().construction_idle() {
+                    child.run_frame_scripts(context);
+                }
             }
+            idle &= container
+                .iter_render_list()
+                .all(|child| child.base().construction_idle());
+        }
+        if idle {
+            self.base().set_construction_idle();
         }
     }
 
@@ -2514,6 +2820,13 @@ pub trait TDisplayObject<'gc>:
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
+
+    /// Whether anything can be seen of this object itself, where it's about to be rendered.
+    #[no_dynamic]
+    fn is_in_view(self, context: &RenderContext<'_, 'gc>) -> bool {
+        let matrix = context.transform_stack.transform().matrix;
+        context.is_visible(&(matrix * self.self_bounds(BoundsMode::Engine)))
+    }
 
     #[no_dynamic]
     fn render(self, context: &mut RenderContext<'_, 'gc>) {
@@ -2564,13 +2877,13 @@ pub trait TDisplayObject<'gc>:
                 if let Some(parent) = self.parent() {
                     // Self-transform changes are automatically handled,
                     // we only want to inform ancestors to avoid unnecessary invalidations for tx/ty
-                    parent.invalidate_cached_bitmap();
+                    parent.check_cached_bitmap();
                 }
             }
             if let Some(color_transform) = &place_object.color_transform {
                 self.set_color_transform(*color_transform);
                 if let Some(parent) = self.parent() {
-                    parent.invalidate_cached_bitmap();
+                    parent.check_cached_bitmap();
                 }
             }
             if let Some(ratio) = place_object.ratio {
@@ -2845,6 +3158,9 @@ pub trait TDisplayObject<'gc>:
 
     /// Inform this object and its ancestors that it has visually changed and must be redrawn.
     /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
+    ///
+    /// This is only necessary for what can't be seen from the commands that render this object, like the
+    /// pixels of a bitmap. For anything else, there's `check_cached_bitmap`.
     #[no_dynamic]
     fn invalidate_cached_bitmap(self) {
         if self.base().invalidate_cached_bitmap() {
@@ -2852,6 +3168,19 @@ pub trait TDisplayObject<'gc>:
             if let Some(parent) = self.parent() {
                 parent.invalidate_cached_bitmap();
             }
+        }
+    }
+
+    /// Informs this object and its ancestors that it may look different now. Caches are only drawn again
+    /// if the commands for that have changed. Often they don't, for example if a text is set to what it
+    /// already is, or if an animation goes on in an object that isn't visible.
+    #[no_dynamic]
+    fn check_cached_bitmap(self) {
+        let mut object: Option<DisplayObject<'gc>> = Some(self.into());
+        while let Some(checked) = object
+            && checked.base().check_cached_bitmap()
+        {
+            object = checked.parent();
         }
     }
 
@@ -3065,6 +3394,19 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+
+        /// Whether `enter_frame` has nothing to do for this object and its descendants. It isn't
+        /// called on them until that changes, see `DisplayObjectBase::clear_idle`.
+        const ENTER_FRAME_IDLE        = 1 << 18;
+
+        /// The same as `ENTER_FRAME_IDLE`, for both `construct_frame` and `run_frame_scripts`.
+        const CONSTRUCTION_IDLE       = 1 << 19;
+
+        /// Whether `ImmediateMotion` was active when this was moved, unless it was rendered since then.
+        const MOVED_IMMEDIATELY       = 1 << 20;
+
+        /// If this object has already had `check_cached_bitmap` called this frame
+        const CACHE_CHECKED           = 1 << 21;
     }
 }
 

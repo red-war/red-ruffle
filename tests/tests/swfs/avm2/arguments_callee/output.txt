@@ -1,0 +1,128 @@
+Counting, 0 arguments, first: undefined
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+Counting, 3 arguments, first: x
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+result: undefined
+calls: 2
+Counting, 2 arguments, first: 1
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+Counting, 3 arguments, first: x
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+result: undefined
+calls: 2
+Derived, 0 more arguments
+rest has callee: false, undefined
+Base.add, 2 arguments
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+Base.add, 2 arguments
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+again: 3again
+sum: 7
+Derived, 2 more arguments
+rest has callee: false, undefined
+Base.add, 2 arguments
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+Base.add, 2 arguments
+  has it: true, true
+  enumerable: false
+  copy has it: false
+  same: true
+  type: function, parameters: true
+  has it: true, true
+  enumerable: false
+  others: false, undefined
+again: aagain
+sum: ab
+Changing: nothing
+has it: true, true
+enumerable: false
+type: function, length: 1
+names: 0
+values: string
+Changing: set
+has it: true, true
+enumerable: false
+type: string, length: 1
+names: 0
+values: string
+Changing: delete
+deleted: true
+has it: false, false
+enumerable: false
+type: undefined, length: 1
+names: 0
+values: string
+Changing: delete twice
+deleted: true
+has it: false, false
+enumerable: false
+type: undefined, length: 1
+names: 0
+values: string
+Changing: enumerable
+has it: true, true
+enumerable: true
+type: function, length: 1
+names: 0,callee
+values: function,string
+Changing: other
+has it: true, true
+enumerable: false
+type: function, length: 1
+names: 0,other
+values: number,string
+Changing: elements
+has it: true, true
+enumerable: false
+type: function, length: 5
+names: 0,1,4
+values: string,string,string

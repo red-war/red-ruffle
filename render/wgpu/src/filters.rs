@@ -27,17 +27,26 @@ use wgpu::vertex_attr_array;
 #[derive(Debug)]
 pub struct FilterSource<'a> {
     pub texture: &'a wgpu::Texture,
+
+    /// The default view of the texture.
+    pub view: &'a wgpu::TextureView,
+
     pub point: (u32, u32),
     pub size: (u32, u32),
 }
 
 impl<'a> FilterSource<'a> {
-    pub fn for_entire_texture(texture: &'a wgpu::Texture) -> Self {
+    pub fn for_entire_texture(texture: &'a wgpu::Texture, view: &'a wgpu::TextureView) -> Self {
         Self {
             texture,
+            view,
             point: (0, 0),
             size: (texture.width(), texture.height()),
         }
+    }
+
+    pub fn is_entire_texture(&self) -> bool {
+        self.point == (0, 0) && self.size == (self.texture.width(), self.texture.height())
     }
 
     pub fn vertices(&self) -> [FilterVertex; 4] {
@@ -204,6 +213,23 @@ impl Filters {
             bevel: BevelFilter::new(device),
             displacement_map: DisplacementMapFilter::new(device),
         }
+    }
+
+    /// How many render passes `apply` needs, more or less.
+    pub fn count_passes(
+        &self,
+        descriptors: &Descriptors,
+        source: &FilterSource,
+        filter: &Filter,
+    ) -> u32 {
+        let blur_passes = match filter {
+            Filter::BlurFilter(filter) => filter.num_passes(),
+            Filter::GlowFilter(filter) => filter.num_passes(),
+            Filter::DropShadowFilter(filter) => filter.num_passes(),
+            Filter::BevelFilter(filter) => filter.num_passes(),
+            _ => 0,
+        };
+        1 + self.blur.count_passes(descriptors, source, blur_passes)
     }
 
     pub fn apply(

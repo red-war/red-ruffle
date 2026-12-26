@@ -71,15 +71,52 @@ pub fn extract_swz(input: &[u8]) -> Result<Vec<u8>> {
 /// let swf_stream = swf::decompress_swf(&data[..]).unwrap();
 /// println!("FPS: {}", swf_stream.header.frame_rate());
 /// ```
-pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
-    // Read SWF header.
-    let compression = read_compression_type(&mut input)?;
+pub fn decompress_swf<'a, R: Read + 'a>(input: R) -> Result<SwfBuf> {
+    let (start, mut data) = decompress_swf_body(input)?;
+    let (header, offset) = read_swf_header(start, &data)?;
 
-    let mut raw_header = [0u8; 5];
-    input.read_exact(&mut raw_header)?;
+    // Remove the header.
+    // As an alternative we could return the entire original buffer with header length,
+    // but that's a nontrivial API change, probably not worth the effort.
+    data.drain(..offset);
 
-    let version = raw_header[0];
-    let uncompressed_len = u32::from_le_bytes(*raw_header.split_last_chunk::<4>().unwrap().1);
+    Ok(SwfBuf { header, data })
+}
+
+/// The part of an SWF file that's never compressed.
+#[derive(Clone, Copy, Debug)]
+pub struct SwfStart {
+    pub compression: Compression,
+    pub version: u8,
+
+    /// This includes the start itself.
+    pub uncompressed_len: u32,
+}
+
+impl SwfStart {
+    pub fn read<R: Read>(mut input: R) -> Result<Self> {
+        let compression = read_compression_type(&mut input)?;
+
+        let mut raw_header = [0u8; 5];
+        input.read_exact(&mut raw_header)?;
+
+        Ok(Self {
+            compression,
+            version: raw_header[0],
+            uncompressed_len: u32::from_le_bytes(*raw_header.split_last_chunk::<4>().unwrap().1),
+        })
+    }
+}
+
+/// Decompresses everything that comes after the start of an SWF file. This begins with the rest of
+/// the header, see `read_swf_header`.
+pub fn decompress_swf_body<'a, R: Read + 'a>(mut input: R) -> Result<(SwfStart, Vec<u8>)> {
+    let start = SwfStart::read(&mut input)?;
+    let SwfStart {
+        compression,
+        version,
+        uncompressed_len,
+    } = start;
 
     // Check whether the SWF version is 0.
     // Note that the behavior should actually vary, depending on the player version:
@@ -134,7 +171,18 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
         log::warn!("SWF length doesn't match header, may be corrupt");
     }
 
-    let mut reader = Reader::new(&data, version);
+    Ok((start, data))
+}
+
+/// Reads the header of an SWF file. The tags follow after it in the decompressed data, at the offset
+/// that's returned as well.
+pub fn read_swf_header(start: SwfStart, data: &[u8]) -> Result<(HeaderExt, usize)> {
+    let SwfStart {
+        compression,
+        version,
+        uncompressed_len,
+    } = start;
+    let mut reader = Reader::new(data, version);
     let stage_size = reader.read_rectangle()?;
     let frame_rate = reader.read_fixed8()?;
     let num_frames = reader.read_u16()?;
@@ -146,17 +194,13 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
         num_frames,
     };
 
-    // Remove the header.
-    // As an alternative we could return the entire original buffer with header length,
-    // but that's a nontrivial API change, probably not worth the effort.
     let offset = reader.as_slice().as_ptr() as usize - data.as_ptr() as usize;
-    data.drain(..offset);
 
     // Parse the first two tags, searching for the FileAttributes and SetBackgroundColor tags.
     // This metadata is useful, so we want to return it along with the header.
     // Note that we don't use `read_tag`, as it would parse tags we may not care about, leading
     // to wasted work.
-    let mut reader = Reader::new(&data, version);
+    let mut reader = Reader::new(&data[offset..], version);
 
     // In SWF8+, FileAttributes should be the first tag in the SWF.
     // FileAttributes anywhere else in the SWF are ignored.
@@ -186,15 +230,13 @@ pub fn decompress_swf<'a, R: Read + 'a>(mut input: R) -> Result<SwfBuf> {
         tag = reader.read_raw_tag();
     }
 
-    Ok(SwfBuf {
-        header: HeaderExt {
-            header,
-            file_attributes,
-            background_color,
-            uncompressed_len: uncompressed_len as i32,
-        },
-        data,
-    })
+    let header = HeaderExt {
+        header,
+        file_attributes,
+        background_color,
+        uncompressed_len: uncompressed_len as i32,
+    };
+    Ok((header, offset))
 }
 
 #[cfg(feature = "flate2")]

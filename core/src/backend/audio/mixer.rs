@@ -6,7 +6,9 @@ use crate::backend::audio::{DecodeError, RegisterError};
 use crate::tag_utils::SwfSlice;
 use ruffle_common::buffer::Substream;
 use ruffle_common::duration::FloatDuration;
+use ruffle_common::file_store::Bytes;
 use slotmap::SlotMap;
+use std::convert::Infallible;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, RwLock};
 use swf::AudioCompression;
@@ -150,7 +152,7 @@ struct Sound {
     /// The audio data of this sound.
     ///
     /// This will be compressed in the format indicated by `format.compression`.
-    data: Arc<[u8]>,
+    data: SoundData,
 
     /// Number of samples in this audio.
     /// This does not include `skip_sample_frames`.
@@ -298,7 +300,7 @@ impl AudioMixer {
     ///  * ActionScript sounds that may have a custom start and loop setting
     fn make_seekable_decoder(
         format: &swf::SoundFormat,
-        data: Cursor<ArcAsRef>,
+        data: Cursor<SoundData>,
     ) -> Result<Box<dyn SeekableDecoder>, decoders::Error> {
         let decoder: Box<dyn SeekableDecoder> = match format.compression {
             AudioCompression::UncompressedUnknownEndian => {
@@ -359,7 +361,7 @@ impl AudioMixer {
         &self,
         sound: &Sound,
         settings: &swf::SoundInfo,
-        data: Cursor<ArcAsRef>,
+        data: Cursor<SoundData>,
     ) -> Result<Box<dyn Stream>, DecodeError> {
         // Instantiate a decoder for the compression that the sound data uses.
         let decoder = Self::make_seekable_decoder(&sound.format, data)?;
@@ -524,7 +526,7 @@ impl AudioMixer {
 
         let sound = Sound {
             format: swf_sound.format.clone(),
-            data: Arc::from(data),
+            data: SoundData::new(data),
             num_sample_frames: swf_sound.num_samples,
             skip_sample_frames,
         };
@@ -534,9 +536,9 @@ impl AudioMixer {
     /// Registers an external MP3 with the audio mixer.
     #[cfg(feature = "mp3")]
     pub fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
-        let data = Arc::from(data);
+        let data = SoundData::new(data);
         // Validate that this is actually MP3 data, and calculate duration and sample rate.
-        let metadata = decoders::mp3_metadata(&data)?;
+        let metadata = decoders::mp3_metadata(data.clone())?;
         let sound = Sound {
             format: swf::SoundFormat {
                 compression: AudioCompression::Mp3,
@@ -584,7 +586,7 @@ impl AudioMixer {
         settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
         let sound = &self.sounds[sound_handle];
-        let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
+        let data = Cursor::new(sound.data.clone());
         // Create a stream that decodes and resamples the sound.
         let stream = if sound.skip_sample_frames == 0
             && settings.in_sample.is_none()
@@ -684,7 +686,7 @@ impl AudioMixer {
     }
 
     pub fn get_sound_size(&self, sound: SoundHandle) -> Option<u32> {
-        self.sounds.get(sound).map(|s| s.data.len() as u32)
+        self.sounds.get(sound).map(|s| s.data.0.len() as u32)
     }
 
     pub fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
@@ -765,20 +767,28 @@ impl AudioMixerProxy {
     }
 }
 
-/// A dummy wrapper struct to implement `AsRef<[u8]>` for `Arc<Vec<u8>>`.
-/// Not having this trait causes problems when trying to use `Cursor<Vec<u8>>`.
-struct ArcAsRef(Arc<[u8]>);
+/// The data of a sound. This implements `AsRef<[u8]>`, so that a `Cursor` can read it.
+#[derive(Clone)]
+struct SoundData(Arc<Bytes>);
 
-impl AsRef<[u8]> for ArcAsRef {
+impl SoundData {
+    fn new(data: &[u8]) -> Self {
+        let make = || Ok::<_, Infallible>(data.to_vec());
+        let Ok(bytes) = Bytes::find_or_make("sound", &[data], data.len(), make);
+        Self(Arc::new(bytes))
+    }
+}
+
+impl AsRef<[u8]> for SoundData {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         &self.0
     }
 }
 
-impl Default for ArcAsRef {
+impl Default for SoundData {
     fn default() -> Self {
-        ArcAsRef(Arc::new([]))
+        Self(Arc::new(Bytes::Memory(Vec::new())))
     }
 }
 

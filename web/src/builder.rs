@@ -449,10 +449,6 @@ impl RuffleInstanceBuilder {
                 tracing::warn!("Font source {font_name} was not recognised (not a valid SWF?)");
             }
         }
-
-        for (default, names) in &self.default_fonts {
-            player.set_default_font(*default, names.clone());
-        }
     }
 
     #[inline]
@@ -735,9 +731,14 @@ impl RuffleInstanceBuilder {
             core.set_show_menu(self.show_menu);
             core.set_allow_fullscreen(self.allow_fullscreen);
             core.set_window_mode(self.wmode.as_deref().unwrap_or("window"));
+            // Browsers tell once there is one. On touch screens, that's only while they are touched.
+            core.set_mouse_in_stage(false);
 
             if matches!(self.device_font_renderer, DeviceFontRenderer::Embedded) {
                 self.setup_fonts(&mut core);
+            }
+            for (default, names) in &self.default_fonts {
+                core.set_default_font(*default, names.clone());
             }
         }
 

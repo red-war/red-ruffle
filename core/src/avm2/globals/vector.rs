@@ -563,7 +563,7 @@ pub fn slice<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(vs) = this.as_vector_storage_mut(activation.gc()) {
+    if let Some(vs) = this.as_vector_storage() {
         let from = args.get_i32(0);
         let to = args.get_i32(1);
         let value_type = vs.value_type();

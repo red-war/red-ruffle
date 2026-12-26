@@ -1,0 +1,24 @@
+// Loops
+12
+1 -1 -1
+54321
+// Values that change later on
+no no yes true false
+0text2 012
+true false
+// Other kinds of values
+all of them are false
+5 3 3 5
+// Expressions
+121 103 108
+1 3 3
+// Errors
+done, true trying, failed, false
+not caught
+0f1f
+// Endless loops
+4
+it doesn't run
+// Closures
+true
+unchanged changed

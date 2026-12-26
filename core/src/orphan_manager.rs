@@ -17,11 +17,29 @@ use std::rc::Rc;
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct OrphanManager<'gc> {
-    orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
+    orphans: Rc<Vec<Orphan<'gc>>>,
+
+    /// The number of frames so far.
+    frame: u64,
+}
+
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+struct Orphan<'gc> {
+    object: DisplayObjectWeak<'gc>,
+
+    /// The frame from which on the object is known to be in use.
+    since: u64,
 }
 
 impl<'gc> OrphanManager<'gc> {
-    fn orphans_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
+    /// How many frames orphans run normally for.
+    const FULL_SPEED_FRAMES: u64 = 300;
+
+    /// Afterwards, only one in this many frames advances them.
+    const SLOW_INTERVAL: u64 = 20;
+
+    fn orphans_mut(&mut self) -> &mut Vec<Orphan<'gc>> {
         Rc::make_mut(&mut self.orphans)
     }
 
@@ -33,18 +51,70 @@ impl<'gc> OrphanManager<'gc> {
     pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
         // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
         // so the pointers can't overlap by accident.
-        if self
-            .orphans
-            .iter()
-            .all(|d| !std::ptr::eq(d.as_ptr(), dobj.as_ptr()))
-        {
-            self.orphans_mut().push(dobj.downgrade());
+        if self.position(dobj).is_none() {
+            let since = self.frame;
+            self.orphans_mut().push(Orphan {
+                object: dobj.downgrade(),
+                since,
+            });
         }
     }
 
+    fn position(&self, dobj: DisplayObject<'gc>) -> Option<usize> {
+        self.orphans
+            .iter()
+            .position(|orphan| std::ptr::eq(orphan.object.as_ptr(), dobj.as_ptr()))
+    }
+
+    /// To be called when a script draws an object, which works for orphans, too.
+    pub fn keep_running(&mut self, dobj: DisplayObject<'gc>) {
+        let mut root = dobj;
+        while let Some(parent) = root.parent() {
+            root = parent;
+        }
+        if let Some(position) = self.position(root) {
+            let since = self.frame;
+            self.orphans_mut()[position].since = since;
+        }
+    }
+
+    /// Calls `enter_frame` on the orphans.
+    ///
+    /// Movies may hold on to clips that they don't show, and that keep playing without anyone
+    /// noticing. When such clips are large, that takes up more time than all that is visible. So
+    /// like Flash Player does with movies that are hidden, this slows them down to a few frames
+    /// per second.
+    pub fn enter_frame(context: &mut UpdateContext<'gc>) {
+        context.orphan_manager.frame += 1;
+        let frame = context.orphan_manager.frame;
+        let mut index = 0;
+
+        Self::each_orphan(context, |orphan, dobj, context| {
+            index += 1;
+            let at_full_speed = frame - orphan.since <= Self::FULL_SPEED_FRAMES;
+            if (at_full_speed || (frame + index) % Self::SLOW_INTERVAL == 0)
+                && !dobj.base().enter_frame_idle()
+            {
+                dobj.enter_frame(context);
+            }
+        });
+    }
+
+    /// Calls the function for each orphan with something to construct or a script to run.
     pub fn each_orphan_obj(
         context: &mut UpdateContext<'gc>,
         mut f: impl FnMut(DisplayObject<'gc>, &mut UpdateContext<'gc>),
+    ) {
+        Self::each_orphan(context, |_, dobj, context| {
+            if !dobj.base().construction_idle() {
+                f(dobj, context);
+            }
+        });
+    }
+
+    fn each_orphan(
+        context: &mut UpdateContext<'gc>,
+        mut f: impl FnMut(&Orphan<'gc>, DisplayObject<'gc>, &mut UpdateContext<'gc>),
     ) {
         // Clone the Rc before iterating over it. Any modifications must go through
         // `Rc::make_mut` in `orphan_objects_mut`, which will leave this `Rc` unmodified.
@@ -53,8 +123,8 @@ impl<'gc> OrphanManager<'gc> {
         let orphan_objs: Rc<_> = context.orphan_manager.orphans.clone();
 
         for orphan in orphan_objs.iter() {
-            if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
-                f(dobj, context);
+            if let Some(dobj) = valid_orphan(orphan.object, context.gc()) {
+                f(orphan, dobj, context);
             }
         }
     }
@@ -63,8 +133,8 @@ impl<'gc> OrphanManager<'gc> {
     /// that have been garbage collected, or are no longer orphans
     /// (they've since acquired a parent).
     pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
-        self.orphans_mut().retain(|d| {
-            if let Some(dobj) = valid_orphan(*d, mc) {
+        self.orphans_mut().retain(|orphan| {
+            if let Some(dobj) = valid_orphan(orphan.object, mc) {
                 // All clips that become orphaned (have their parent removed, or start out with no parent)
                 // get added to the orphan list. However, there's a distinction between clips
                 // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
@@ -97,6 +167,7 @@ impl Default for OrphanManager<'_> {
     fn default() -> Self {
         Self {
             orphans: Rc::new(Vec::new()),
+            frame: 0,
         }
     }
 }

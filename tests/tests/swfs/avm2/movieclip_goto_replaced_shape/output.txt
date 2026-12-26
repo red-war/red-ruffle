@@ -1,0 +1,13 @@
+frame 1: shape #0 with 10x10 at 0, label
+frame 2: shape #0 with 20x20 at 0, label
+frame 3: shape #0 with 30x30 at 7, label
+frame 1: shape #1 with 10x10 at 0, label
+frame 3: shape #1 with 30x30 at 7, label
+frame 2: shape #2 with 20x20 at 0, label
+frame 1: shape #3 with 10x10 at 0, label
+frame 4: label, shape #4 with 10x10 at 0
+frame 3: label, shape #5 with 30x30 at 7
+frame 4: label, shape #6 with 10x10 at 0
+frame 1: label, shape #6 with 10x10 at 0
+frame 2: label, shape #6 with 20x20 at 0
+frame 1: label, shape #7 with 10x10 at 0

@@ -566,9 +566,16 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         index: u32,
         activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        let name = self
-            .get_enumerant_name(index, activation)?
-            .coerce_to_string(activation)?;
+        let name = self.get_enumerant_name(index, activation)?;
+
+        // (fast) side path for array-likes, whose enumerant names are indices
+        if let Some(index) = name.try_as_index()
+            && let Some(value) = self.get_index_property(index)
+        {
+            return Ok(value);
+        }
+
+        let name = name.coerce_to_string(activation)?;
 
         // todo: this probably doesn't need non-public accesses
         Value::from(self.into()).get_public_property(name, activation)

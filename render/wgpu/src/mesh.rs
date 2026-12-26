@@ -1,11 +1,12 @@
 use crate::backend::WgpuRenderBackend;
 use crate::target::RenderTarget;
+use crate::utils::create_texture;
 use crate::{Descriptors, GradientUniforms, PosColorVertex, PosUvVertex, as_texture};
 use std::any::Any;
 use std::ops::Range;
-use wgpu::util::DeviceExt;
 
 use crate::buffer_builder::BufferBuilder;
+use crate::surface::bounds::Bounds;
 use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
 use ruffle_render::bitmap::BitmapSource;
 use ruffle_render::tessellator::{Bitmap, Draw as LyonDraw, DrawType as TessDrawType, Gradient};
@@ -17,6 +18,7 @@ const GRADIENT_SIZE: usize = 256;
 #[derive(Debug)]
 pub struct Mesh {
     pub draws: Vec<Draw>,
+    pub bounds: Bounds,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
 }
@@ -320,24 +322,33 @@ impl CommonGradient {
 
             colors
         };
-        let texture = descriptors.device.create_texture_with_data(
-            &descriptors.queue,
+        let size = wgpu::Extent3d {
+            width: GRADIENT_SIZE as u32,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = create_texture(
+            &descriptors.device,
             &wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d {
-                    width: GRADIENT_SIZE as u32,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
-            wgpu::util::TextureDataOrder::LayerMajor,
+        );
+        descriptors.queue.write_texture(
+            texture.as_image_copy(),
             &colors[..],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * GRADIENT_SIZE as u32),
+                rows_per_image: None,
+            },
+            size,
         );
         let view = texture.create_view(&Default::default());
 

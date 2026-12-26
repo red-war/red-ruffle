@@ -115,6 +115,9 @@ pub fn _set_property_is_enumerable<'gc>(
 
     if let Some(this) = this.as_object() {
         let is_enum = args.get_bool(2);
+        if let Some(array) = this.as_array_object() {
+            array.make_callee(activation.context);
+        }
         this.set_local_property_is_enumerable(activation.gc(), name, is_enum);
     } else {
         let instance_class = this.instance_class(activation);

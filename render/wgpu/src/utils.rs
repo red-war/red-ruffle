@@ -127,6 +127,48 @@ impl BufferDescription for BufferDimensions {
     }
 }
 
+/// Browsers don't tell right away if there isn't enough memory.
+#[cfg(target_family = "wasm")]
+pub fn create_texture(
+    device: &wgpu::Device,
+    descriptor: &wgpu::TextureDescriptor<'_>,
+) -> wgpu::Texture {
+    device.create_texture(descriptor)
+}
+
+/// Returns a new texture, even if it takes a while until there's enough memory for it. Nothing can be
+/// drawn with the one that wgpu returns otherwise.
+#[cfg(not(target_family = "wasm"))]
+pub fn create_texture(
+    device: &wgpu::Device,
+    descriptor: &wgpu::TextureDescriptor<'_>,
+) -> wgpu::Texture {
+    use futures::FutureExt;
+    use std::time::Duration;
+
+    const MAX_PAUSE: Duration = Duration::from_secs(2);
+
+    let mut pause = Duration::from_millis(10);
+    loop {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = device.create_texture(descriptor);
+        let Some(error) = scope.pop().now_or_never().flatten() else {
+            return texture;
+        };
+
+        let wgpu::Extent3d { width, height, .. } = descriptor.size;
+        assert!(
+            pause <= MAX_PAUSE,
+            "No memory for a picture with {width}x{height} pixels: {error}"
+        );
+        tracing::warn!("Waiting for memory for a picture with {width}x{height} pixels");
+        // What isn't needed any more is only freed once the graphics card is done with it
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        std::thread::sleep(pause);
+        pause *= 2;
+    }
+}
+
 pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
@@ -195,15 +237,9 @@ pub fn supported_sample_count(
     sample_count
 }
 
-pub fn run_copy_pipeline(
-    descriptors: &Descriptors,
-    format: wgpu::TextureFormat,
-    frame_view: &wgpu::TextureView,
-    input: &wgpu::TextureView,
-    sample_count: u32,
-    encoder: &mut CommandEncoder,
-) {
-    let copy_bind_group = descriptors
+/// What the copy pipeline needs to draw the given texture.
+pub fn copy_bind_group(descriptors: &Descriptors, input: &wgpu::TextureView) -> wgpu::BindGroup {
+    descriptors
         .device
         .create_bind_group(&wgpu::BindGroupDescriptor {
             layout: &descriptors.bind_layouts.bitmap,
@@ -220,9 +256,19 @@ pub fn run_copy_pipeline(
                 },
             ],
             label: create_debug_label!("Copy bind group").as_deref(),
-        });
+        })
+}
 
-    let pipeline = descriptors.copy_pipeline(format, sample_count);
+pub fn run_copy_pipeline(
+    descriptors: &Descriptors,
+    format: wgpu::TextureFormat,
+    frame_view: &wgpu::TextureView,
+    input: &wgpu::TextureView,
+    sample_count: u32,
+    encoder: &mut CommandEncoder,
+) {
+    let copy_bind_group = copy_bind_group(descriptors, input);
+    let pipeline = descriptors.copy_pipeline(format, sample_count, false);
 
     // We overwrite the pixels in the target texture (no blending at all),
     // so this doesn't matter.

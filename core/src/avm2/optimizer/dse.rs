@@ -4,9 +4,9 @@ use crate::avm2::op::Op;
 use crate::avm2::optimizer::blocks::assemble_blocks;
 use crate::avm2::verify::Exception;
 
+use fnv::{FnvHashMap, FnvHashSet};
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 
 const MAX_LOCAL_COUNT: usize = 80;
 const MAX_BLOCK_COUNT: usize = 800;
@@ -95,7 +95,7 @@ pub fn eliminate_dead_stores<'gc>(
     method: Method<'gc>,
     code_slice: &[Cell<Op<'gc>>],
     method_exceptions: &[Exception<'gc>],
-    jump_targets: &HashSet<usize>,
+    jump_targets: &FnvHashSet<usize>,
     sets_local_0: bool,
 ) {
     if !activation.avm2().optimizer_settings().dse_enabled {
@@ -136,7 +136,7 @@ pub fn eliminate_dead_stores<'gc>(
 
     // A map associating the op index of a store to whether that store is known
     // to be live.
-    let mut stores_map = HashMap::new();
+    let mut stores_map = FnvHashMap::default();
 
     // A list of current abstract states, indexed by block index
     let mut abstract_states: Vec<Option<Locals>> = vec![None; block_list.len()];
@@ -212,7 +212,7 @@ fn process_jump(
     target: usize,
     abstract_states: &mut [Option<Locals>],
     current_state: &Locals,
-    op_index_to_block_index_table: &HashMap<usize, usize>,
+    op_index_to_block_index_table: &FnvHashMap<usize, usize>,
     worklist: &mut Vec<usize>,
     do_optimize: bool,
 ) {
@@ -242,15 +242,15 @@ fn run_dse(
     start_index: usize,
     ops: &[Cell<Op>],
     initial_state: Locals,
-    stores_map: &mut HashMap<usize, bool>,
+    stores_map: &mut FnvHashMap<usize, bool>,
     abstract_states: &mut [Option<Locals>],
-    op_index_to_block_index_table: &HashMap<usize, usize>,
+    op_index_to_block_index_table: &FnvHashMap<usize, usize>,
     worklist: &mut Vec<usize>,
     do_optimize: bool,
 ) {
     let mut locals = initial_state;
 
-    let load_local = |local: &mut LocalStoresInfo, stores_map: &mut HashMap<usize, bool>| {
+    let load_local = |local: &mut LocalStoresInfo, stores_map: &mut FnvHashMap<usize, bool>| {
         // Mark the previous stores to the register as live
         if do_optimize {
             for store_index in local.iter_stores() {

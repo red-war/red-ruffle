@@ -15,7 +15,7 @@ use crate::avm2::vtable::VTable;
 use crate::avm2::{Avm2, Multiname, Namespace};
 use crate::context::UpdateContext;
 use crate::string::{AvmAtom, AvmString};
-use crate::tag_utils::SwfMovie;
+use crate::tag_utils::{DataRange, SwfMovie};
 use gc_arena::barrier::field;
 use gc_arena::lock::OnceLock;
 use gc_arena::{Collect, Gc, Mutation};
@@ -23,9 +23,13 @@ use std::cell::Cell;
 use std::fmt::Debug;
 use std::rc::Rc;
 use swf::avm2::types::{
-    AbcFile, Index, Method as AbcMethod, Multiname as AbcMultiname, Namespace as AbcNamespace,
+    Index, Method as AbcMethod, Multiname as AbcMultiname, Namespace as AbcNamespace,
     Script as AbcScript,
 };
+
+/// An ABC file. Its strings and code are only in the data of the movie, see `TranslationUnit::data`.
+pub type AbcFile = swf::avm2::types::AbcFile<DataRange>;
+pub type AbcMethodBody = swf::avm2::types::MethodBody<DataRange>;
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
@@ -145,6 +149,16 @@ impl<'gc> TranslationUnit<'gc> {
     /// Retrieve the underlying `AbcFile` for this translation unit.
     pub fn abc(self) -> Rc<AbcFile> {
         self.0.abc.clone()
+    }
+
+    /// Like `abc`, for as long as the translation unit is there.
+    pub fn abc_ref(&self) -> &AbcFile {
+        &self.0.abc
+    }
+
+    /// Returns the data of a string or of code in the `AbcFile`.
+    pub fn data(&self, range: DataRange) -> &[u8] {
+        self.0.movie.slice(range)
     }
 
     /// Determines whether this `TranslationUnit` and the provided
@@ -294,15 +308,15 @@ impl<'gc> TranslationUnit<'gc> {
             return Ok(*atom);
         }
 
-        let raw = if idx == 0 {
+        let raw: &[u8] = if idx == 0 {
             &[]
         } else {
             let strings = &self.0.abc.constant_pool.strings;
 
-            strings
+            let range = strings
                 .get(idx - 1)
-                .ok_or_else(|| make_error_1032(activation, idx, strings.len()))?
-                .as_slice()
+                .ok_or_else(|| make_error_1032(activation, idx, strings.len()))?;
+            self.data(*range)
         };
 
         let atom = activation
@@ -658,6 +672,10 @@ impl<'gc> Script<'gc> {
 
     pub fn global_class(self) -> Class<'gc> {
         self.0.globals.instance_class()
+    }
+
+    pub fn is_initialized(self) -> bool {
+        self.0.initialized.get()
     }
 
     /// Return the global scope for the script.

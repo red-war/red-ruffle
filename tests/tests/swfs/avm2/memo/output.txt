@@ -1,0 +1,121 @@
+// What a function has read changes
+at first: 60
+slot of an element: 90
+other element: 1060
+push: 6060
+length: 60
+splice: 50
+static variable: 7
+unshift: 77
+reverse: 4
+sortOn: 3
+sorted copy: 3 4 70 
+slot of an element in a copy: 4 70 6000 
+descending: 6000 70 4 
+sorted by a getter: 6000 70 4 
+what a getter reads: 6000 70 41 
+sorted with a function: 6000
+what a function reads: 7000
+more elements: 13000
+indices: 3 2 0 1 
+other indices: 3 0 2 1 
+shared array: 6000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9, 7000, 9
+shared array with fewer elements: 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000, 7000, 6000
+delete an element: 1
+fill the hole: 0
+setter: 12590
+slot by name: 12591
+dynamic properties: 3
+dynamic property: 201
+new dynamic property: 3201
+delete a dynamic property: 3200
+not enumerable: 3000
+numeric property: 43000
+dictionary: one
+entry of a dictionary: two
+delete an entry: 
+entry with a string: three
+vector: 6
+element of a vector: 24
+push to a vector: 324
+length of a vector: 1
+function: 6
+other function: 500
+// What an object inherits changes
+missing: 
+in Object.prototype: from Object
+in Loose.prototype: from Loose
+own: own
+own one deleted: from Loose
+all deleted: 
+// Methods of instances
+a: 21
+b: 41
+a changed: 22
+b didn't: 41
+b changed: 123
+overridden: 62
+overridden, changed: 306
+// Functions that use other ones
+inner: 10
+outer: 50
+outer after a change for inner: 5030
+inner after that: 1006
+outer after its own change: 5037
+recursive: 610
+// Arguments that look alike
+int 1: number 1
+Number 1.5: number 1.5
+String 1: string 1
+true: boolean true
+null: object null
+undefined: undefined undefined
+NaN: number NaN
+0: Infinity
+-0: -Infinity
+ab: string ab
+a + b: string ab
+rest: 3
+less rest: 1
+defaults: 3
+no defaults: 5
+// Functions with effects
+counts calls: true
+40
+changes its argument: 40
+appends: 40
+through a setter: 40
+only sometimes: 8
+through a callback: 80
+moves a position: 780
+// Functions that return objects
+new ones each time: true
+0,1,2 | changed,1,2 | 0,1,2
+existing one: true, true
+gone: null
+closures: 40, 6
+temporary objects: 6 2 10 undefined 52 4 7
+temporary bytes: 98 1 3 bbc
+pieces of a string: 2
+class as a value: 9
+// Random numbers
+roll: true
+half of the time: true
+seldom: true
+disguised: 15
+disguised, changed: 105
+// What comes from elsewhere
+width: 50
+x: 12
+x: 13
+children: 1
+time passes
+// Errors
+thrown: 20
+caught inside: -3
+null: 40
+no longer null: 3
+// Conversions of objects
+toString: 40
+valueOf: 80
+date: 2020

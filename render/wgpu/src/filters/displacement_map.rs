@@ -160,7 +160,7 @@ impl DisplacementMapFilter {
                         compilation_options: Default::default(),
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::pipeline_cache::current().as_ref(),
                 })
         })
     }
@@ -191,10 +191,8 @@ impl DisplacementMapFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
-        let source_view = source.texture.create_view(&Default::default());
         let map_handle = filter.map_bitmap.clone()?;
         let map_texture = as_texture(&map_handle);
-        let map_view = map_texture.texture.create_view(&Default::default());
 
         let shader_component =
             |value| DisplacementMapFilterComponent::from_value(value).map_or(0, |c| c as u32);
@@ -238,11 +236,11 @@ impl DisplacementMapFilter {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&source_view),
+                        resource: wgpu::BindingResource::TextureView(source.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&map_view),
+                        resource: wgpu::BindingResource::TextureView(&map_texture.view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,

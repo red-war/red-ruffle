@@ -365,7 +365,7 @@ impl<'gc> Context3DObject<'gc> {
 
         self.with_context_3d(|ctx| {
             ctx.process_command(Context3DCommand::CopyBitmapToTexture {
-                source: source.pixels_rgba(),
+                source: &source.pixels_rgba(),
                 source_width: source.width(),
                 source_height: source.height(),
                 dest,

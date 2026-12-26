@@ -91,17 +91,8 @@ pub fn fill_bitmap_data_from_symbol<'gc>(
     activation: &mut Activation<'_, 'gc>,
     bd: &CompressedBitmap,
 ) -> BitmapData<'gc> {
-    let bitmap = bd.decode().expect("Failed to decode BitmapData");
-    BitmapData::new_with_pixels(
-        activation.context.gc_context,
-        bitmap.width(),
-        bitmap.height(),
-        true,
-        bitmap
-            .as_colors()
-            .map(crate::bitmap::bitmap_data::Color::from)
-            .collect(),
-    )
+    let (pixels, _) = bd.decode_pixels().expect("Failed to decode BitmapData");
+    BitmapData::from_picture(activation.gc(), pixels, true)
 }
 
 /// Implements `flash.display.BitmapData`'s 'init' method (invoked from the AS3 constructor)

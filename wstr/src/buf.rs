@@ -163,7 +163,8 @@ impl WString {
     pub(crate) fn from_utf8_inner(ascii: &[u8], tail: &str) -> Self {
         let is_wide = tail.find(|ch| ch > u8::MAX.into()).is_some();
         if is_wide {
-            let mut buf = Vec::new();
+            // These can be whole files, so there shouldn't be any unused room
+            let mut buf = Vec::with_capacity(ascii.len() + tail.encode_utf16().count());
             buf.extend(ascii.iter().map(|c| u16::from(*c)));
             buf.extend(tail.encode_utf16());
             Self::from_buf(buf)

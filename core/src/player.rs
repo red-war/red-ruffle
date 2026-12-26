@@ -7,7 +7,8 @@ use crate::avm1::Value;
 use crate::avm1::{Activation, ActivationIdentifier};
 use crate::avm2::object::EventObject as Avm2EventObject;
 use crate::avm2::{
-    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
+    Activation as Avm2Activation, Avm2, CallStack, MemoSettings, MemoStatistics, OptimizerSettings,
+    SharedObjectObject,
 };
 use crate::backend::navigator::ErrorResponse;
 use crate::backend::navigator::FetchReason;
@@ -22,6 +23,7 @@ use crate::backend::{
     storage::StorageBackend,
     ui::{MouseCursor, UiBackend},
 };
+use crate::bitmap::bitmap_data::take_new_textures;
 use crate::compatibility_rules::CompatibilityRules;
 use crate::compatibility_rules::UrlRewriteStage;
 use crate::config::{Letterbox, NetworkingAccessMode};
@@ -35,6 +37,7 @@ use crate::display_object::{
     StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
     WindowMode,
 };
+use crate::ephemerons::{Arena, HasEphemerons, Visitor};
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult, KeyCode, MouseButton, PlayerEvent};
@@ -45,10 +48,12 @@ use crate::font::DefaultFont;
 use crate::frame_lifecycle::{FramePhase, run_all_phases_avm2};
 use crate::input::InputEvent;
 use crate::input::InputManager;
+use crate::inspect::{Inspector, Selector};
 use crate::library::Library;
 use crate::limits::ExecutionLimit;
 use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
+use crate::motion::{ImmediateMotion, Motion};
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::socket::Sockets;
@@ -59,10 +64,14 @@ use crate::system_properties::SystemProperties;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::timer::Timers;
 use crate::vminterface::Instantiator;
+use crate::windows::WindowFitter;
+use crate::zoom::{SceneZoom, Vector};
 use async_channel::Sender;
 use enumset::EnumSet;
 use fnv::FnvHashSet;
+use gc_arena::arena::CollectionPhase;
 use gc_arena::lock::GcRefLock;
+use gc_arena::metrics::Pacing;
 use gc_arena::{Collect, DynamicRootSet, Mutation, Rootable};
 use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
@@ -92,6 +101,12 @@ pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans.subse
 struct GcRoot<'gc> {
     avm2_callstack: GcRefLock<'gc, CallStack<'gc>>,
     data: GcRefLock<'gc, GcRootData<'gc>>,
+}
+
+impl<'gc> HasEphemerons<'gc> for GcRoot<'gc> {
+    fn visit_ephemerons(&self, mc: &Mutation<'gc>, visitor: &mut impl Visitor<'gc>) {
+        self.data.borrow_mut(mc).library.visit_ephemerons(visitor);
+    }
 }
 
 #[derive(Clone)]
@@ -306,7 +321,22 @@ impl<'gc> GcRootData<'gc> {
     }
 }
 
-type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
+type GcArena = Arena<Rootable![GcRoot<'_>]>;
+
+/// Runs the garbage collector at more than twice its default pace.
+///
+/// It only goes by the number of objects. By default, there can be over two unused objects for each
+/// one in use before they are freed. For movies with millions of objects, that takes more memory
+/// than WebAssembly can have.
+const GC_PACING: Pacing = Pacing {
+    sleep_factor: 0.2,
+    mark_factor: 0.05,
+    trace_factor: 0.2,
+    keep_factor: 0.025,
+    drop_factor: 0.1,
+    free_factor: 0.15,
+    ..Pacing::DEFAULT
+};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RunState {
@@ -339,6 +369,18 @@ pub struct Player {
 
     run_state: RunState,
     needs_render: bool,
+
+    /// Whether to tell the renderer how things have moved since the previous frame.
+    tracks_motion: bool,
+
+    /// The number of frames that have run so far.
+    frames_run: u32,
+
+    /// The value of `frames_run` when the movie was last rendered.
+    frames_rendered: u32,
+
+    /// The number of times that the movie was rendered after `frames_run` had changed.
+    motion_frame: u32,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -422,6 +464,16 @@ pub struct Player {
 
     /// Any compatibility rules to apply for this movie.
     compatibility_rules: CompatibilityRules,
+
+    /// The size of the textures that were made since a garbage collection last began, and whether that has ended.
+    new_textures: usize,
+    is_garbage_collected: bool,
+
+    /// Keeps windows within the content in view, if that is wanted.
+    window_fitter: Option<WindowFitter>,
+
+    /// Lets the user zoom some of the scenes within the content.
+    scene_zoom: SceneZoom,
 
     /// Sends notifications back from the core player to the frontend.
     notification_sender: Option<Sender<PlayerNotification>>,
@@ -633,6 +685,14 @@ impl Player {
             StreamManager::tick(context, dt);
         });
         self.audio.tick();
+    }
+
+    /// Leaves out the frames of some time that has passed, for example because the last one took
+    /// long. Timers don't depend on frames, so those that are due by now run with the next tick.
+    pub fn skip_frames(&mut self, dt: Duration) {
+        if self.is_playing() {
+            self.mutate_with_update_context(|context| context.timers.skip(dt));
+        }
     }
 
     pub fn time_til_next_timer(&self) -> Option<f64> {
@@ -956,6 +1016,10 @@ impl Player {
         }
 
         self.run_state = state;
+
+        self.mutate_with_update_context(|context| {
+            context.timers.set_running(state == RunState::Playing);
+        });
     }
 
     pub fn set_is_playing(&mut self, v: bool) {
@@ -1010,6 +1074,144 @@ impl Player {
 
         // Flash Player renders right away when the viewport is resized,
         // without waiting for the next frame.
+        self.needs_render = true;
+    }
+
+    /// Sets whether windows within the content are kept in view, see [`WindowFitter`].
+    pub fn set_fit_windows(&mut self, fit: bool) {
+        if fit != self.window_fitter.is_some() {
+            self.window_fitter = fit.then(WindowFitter::default);
+            self.needs_render = true;
+        }
+    }
+
+    /// Sets which scenes within the content can be zoomed, by something that is only there along with
+    /// each of them, and what menus are like that come up in them. See [`SceneZoom`].
+    pub fn set_zoomable_scenes(&mut self, signs: Vec<Selector>, menus: Option<Selector>) {
+        self.scene_zoom.set_scenes(signs, menus);
+    }
+
+    /// Sets whether all scenes have their usual scale for now.
+    pub fn set_zoom_paused(&mut self, is_paused: bool) {
+        self.zoom(|zoom, context| zoom.set_paused(is_paused, context));
+        self.needs_render = true;
+    }
+
+    /// Moves and zooms the scene along with two fingers. Their places are in pixels of the viewport, with
+    /// the finger first that has taken the place of the mouse. Returns false if there's nothing to zoom.
+    pub fn pinch(&mut self, fingers: [[f64; 2]; 2]) -> bool {
+        let fingers = fingers.map(|finger| self.to_movie(finger));
+        if !self.scene_zoom.is_pinching() {
+            let middle: Vector = std::array::from_fn(|i| (fingers[0][i] + fingers[1][i]) / 2.0);
+            if !self.zoom(|zoom, context| zoom.can_pinch(context, middle)) {
+                return false;
+            }
+            if !self.scene_zoom.is_pressed() {
+                // The first finger is on something else, which this isn't about.
+                let button = MouseButton::Left;
+                if self.input.is_mouse_down(button) {
+                    self.mouse_in_stage = false;
+                    let [x, y] = self.to_viewport(fingers[0]);
+                    self.handle_input_event(PlayerEvent::MouseUp { x, y, button });
+                }
+                self.mouse_in_stage = true;
+                let [x, y] = self.to_viewport(middle);
+                let index = None;
+                self.handle_event(PlayerEvent::MouseDown {
+                    x,
+                    y,
+                    button,
+                    index,
+                });
+            }
+        }
+        let Some(mouse) = self.zoom(|zoom, context| zoom.pinch(context, fingers)) else {
+            return false;
+        };
+        self.move_mouse(mouse);
+        true
+    }
+
+    /// Has the scene only follow this finger from now on. Returns false if there was nothing to zoom.
+    pub fn end_pinch(&mut self, finger: [f64; 2]) -> bool {
+        let finger = self.to_movie(finger);
+        let Some(mouse) = self.zoom(|zoom, context| zoom.end_pinch(context, finger)) else {
+            return false;
+        };
+        self.move_mouse(mouse);
+        true
+    }
+
+    fn move_mouse(&mut self, place: Vector) {
+        let [x, y] = self.to_viewport(place);
+        self.handle_input_event(PlayerEvent::MouseMove { x, y });
+        self.needs_render = true;
+    }
+
+    fn zoom<R>(&mut self, f: impl FnOnce(&mut SceneZoom, &mut UpdateContext<'_>) -> R) -> R {
+        let mut zoom = std::mem::take(&mut self.scene_zoom);
+        let result = self.mutate_with_update_context(|context| f(&mut zoom, context));
+        self.scene_zoom = zoom;
+        result
+    }
+
+    fn to_movie(&mut self, [x, y]: [f64; 2]) -> Vector {
+        let to_movie =
+            self.mutate_with_update_context(|context| context.stage.inverse_view_matrix());
+        let place = to_movie * Point::from_pixels(x, y);
+        [place.x.to_pixels(), place.y.to_pixels()]
+    }
+
+    fn to_viewport(&mut self, [x, y]: Vector) -> [f64; 2] {
+        let to_viewport = self.mutate_with_update_context(|context| context.stage.view_matrix());
+        let place = to_viewport * Point::from_pixels(x, y);
+        [place.x.to_pixels(), place.y.to_pixels()]
+    }
+
+    /// Has content see the mouse where that belongs in a scene that the user has zoomed.
+    fn adapt_to_zoom(&mut self, event: PlayerEvent) -> PlayerEvent {
+        let (PlayerEvent::MouseMove { x, y }
+        | PlayerEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+        }) = event
+        else {
+            return event;
+        };
+        if !self.scene_zoom.is_pressed() {
+            return event;
+        }
+        let finger = self.to_movie([x, y]);
+        let mouse = self.zoom(|zoom, context| zoom.drag(context, finger));
+        let [x, y] = mouse.map_or([x, y], |mouse| self.to_viewport(mouse));
+        self.needs_render |= mouse.is_some();
+        match event {
+            PlayerEvent::MouseUp { button, .. } => {
+                if self.scene_zoom.release() {
+                    // Whatever the finger is on by now must not get a click.
+                    self.mouse_in_stage = false;
+                }
+                PlayerEvent::MouseUp { x, y, button }
+            }
+            _ => PlayerEvent::MouseMove { x, y },
+        }
+    }
+
+    /// Reserves some room for things that content has moved out of the way, see
+    /// [`Stage::set_footer_height`].
+    pub fn set_footer_height(&mut self, height: f64) {
+        self.mutate_with_update_context(|context| {
+            context.stage.set_footer_height(context, height);
+        });
+        self.needs_render = true;
+    }
+
+    /// Reserves some room at both sides, see [`Stage::set_side_width`].
+    pub fn set_side_width(&mut self, width: f64) {
+        self.mutate_with_update_context(|context| {
+            context.stage.set_side_width(context, width);
+        });
         self.needs_render = true;
     }
 
@@ -1070,7 +1272,17 @@ impl Player {
     /// Handle an event sent into the player from the external windowing system
     /// or an HTML element.
     pub fn handle_event(&mut self, event: PlayerEvent) -> bool {
-        match event {
+        let event = self.adapt_to_zoom(event);
+        let pressed_at = match event {
+            PlayerEvent::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            } => Some((x, y)),
+            _ => None,
+        };
+        let is_handled = match event {
             PlayerEvent::FocusGained | PlayerEvent::FocusLost => self.handle_focus_event(event),
             PlayerEvent::KeyDown { .. }
             | PlayerEvent::KeyUp { .. }
@@ -1084,7 +1296,12 @@ impl Player {
             | PlayerEvent::Ime { .. }
             | PlayerEvent::TextInput { .. }
             | PlayerEvent::TextControl { .. } => self.handle_input_event(event),
+        };
+        if let Some((x, y)) = pressed_at {
+            let mouse = self.to_movie([x, y]);
+            self.zoom(|zoom, context| zoom.press(context, mouse));
         }
+        is_handled
     }
 
     fn handle_focus_event(&mut self, event: PlayerEvent) -> bool {
@@ -1117,6 +1334,8 @@ impl Player {
     /// 7. Mouse state is updated. This triggers button rollovers, which are a
     ///    second wave of event processing.
     fn handle_input_event(&mut self, event: PlayerEvent) -> bool {
+        let _immediate_motion = ImmediateMotion::start();
+
         let mut player_event_handled = false;
         let prev_mouse_buttons = self.input.get_mouse_down_buttons();
         let Some(event) = self.input.process_event(event) else {
@@ -1526,7 +1745,13 @@ impl Player {
                 && changed_mouse_buttons.is_empty()
                 && context.mouse_data.hovered.is_some();
 
-            let new_over_object = if mouse_in_stage {
+            // Finding what is under the mouse takes long in complex scenes, so only do it if the
+            // result makes a difference.
+            let is_hovered_gone = context.mouse_data.hovered.is_some_and(|hovered| {
+                let object = hovered.as_displayobject();
+                !object.visible() || (!object.movie().is_action_script_3() && object.avm1_removed())
+            });
+            let new_over_object = if mouse_in_stage && (!skip_mouse_hover || is_hovered_gone) {
                 run_mouse_pick(context, true)
             } else {
                 None
@@ -2030,6 +2255,7 @@ impl Player {
         self.update(|context| {
             // TODO: Is this order correct?
             run_all_phases_avm2(context);
+            Avm2::end_frame(context);
             Avm1::run_frame(context);
             AudioManager::update_sounds(context);
             LocalConnections::update_connections(context);
@@ -2041,7 +2267,24 @@ impl Player {
             }
         });
 
+        self.frames_run = self.frames_run.wrapping_add(1);
         self.needs_render = true;
+    }
+
+    /// Has the renderer told how things have moved since the previous frame, so that it can show them
+    /// in between as well.
+    pub fn set_tracks_motion(&mut self, tracks_motion: bool) {
+        self.tracks_motion = tracks_motion;
+    }
+
+    /// What has come out of keeping the results of AVM2 methods so far.
+    pub fn avm2_memo_statistics(&mut self) -> MemoStatistics {
+        self.mutate_with_update_context(|context| context.avm2.memo_statistics())
+    }
+
+    /// The number of frames that have run so far. This starts again from 0 once it gets too large.
+    pub fn frames_run(&self) -> u32 {
+        self.frames_run
     }
 
     pub fn render(&mut self) {
@@ -2068,11 +2311,24 @@ impl Player {
             });
         }
 
+        if let Some(mut fitter) = self.window_fitter.take() {
+            self.mutate_with_update_context(|context| fitter.update(context));
+            self.window_fitter = Some(fitter);
+        }
+        let frame = self.frames_run;
+        self.zoom(|zoom, context| zoom.update(context, frame));
+
         let mut background_color = Color::WHITE;
+
+        if self.frames_rendered != self.frames_run {
+            self.frames_rendered = self.frames_run;
+            self.motion_frame = self.motion_frame.wrapping_add(1);
+        }
 
         let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
             let stage = gc_root.stage;
 
+            let viewport = this.renderer.viewport_dimensions();
             let mut cache_draws = vec![];
             let mut render_context = RenderContext {
                 renderer: this.renderer.deref_mut(),
@@ -2082,8 +2338,19 @@ impl Player {
                 library: &mut gc_root.library,
                 ui: this.ui.deref(),
                 transform_stack: &mut this.transform_stack,
-                is_offscreen: false,
+                visible_bounds: Some(Rectangle {
+                    x_min: Twips::ZERO,
+                    x_max: Twips::from_pixels(viewport.width.into()),
+                    y_min: Twips::ZERO,
+                    y_max: Twips::from_pixels(viewport.height.into()),
+                }),
+                sides: None,
+                motion: this.tracks_motion.then(|| {
+                    let sudden_distance = viewport.width.min(viewport.height) as f64 / 60.0;
+                    Motion::new(this.motion_frame, Twips::from_pixels(sudden_distance))
+                }),
                 use_bitmap_cache: true,
+                stretch_bitmap_cache: this.scene_zoom.is_pinching(),
                 stage,
                 player_runtime: this.player_runtime,
             };
@@ -2107,6 +2374,7 @@ impl Player {
             let commands = render_context.commands;
 
             gc_root.library.sweep_font_caches();
+            gc_root.library.end_frame();
 
             (cache_draws, commands)
         });
@@ -2261,6 +2529,11 @@ impl Player {
                 }
             }
         }
+    }
+
+    /// Runs the closure `f` with an `Inspector`, which tells what's on the stage.
+    pub fn inspect<R>(&mut self, f: impl FnOnce(&mut Inspector<'_, '_>) -> R) -> R {
+        self.mutate_with_update_context(|context| f(&mut Inspector::new(context)))
     }
 
     /// Runs the closure `f` with an `UpdateContext`.
@@ -2425,6 +2698,75 @@ impl Player {
         self.gc_arena.borrow_mut().collect_debt();
 
         rval
+    }
+
+    /// Goes on with a garbage collection that has already started until then. Returns whether there's
+    /// more to do.
+    ///
+    /// Without this, a collection takes as long as it takes the movie to make a certain number of new
+    /// objects. The memory of those is needed on top of that for the old ones.
+    ///
+    /// This also starts one if there are a lot of new pictures. It would only go by the number of
+    /// objects otherwise, but a single one with a picture for all of a scene can be as large as a
+    /// million others. Movies often make a few of them for each scene and never use them again.
+    pub fn collect_garbage(&mut self, until: Instant) -> bool {
+        /// This is about a tenth of a millisecond.
+        const STEP: f64 = 100.0;
+
+        /// In bytes.
+        const MANY_TEXTURES: usize = 160 << 20;
+
+        self.new_textures += take_new_textures();
+        let mut arena = self.gc_arena.borrow_mut();
+        let is_sleeping = arena.collection_phase() == CollectionPhase::Sleeping;
+        if std::mem::replace(&mut self.is_garbage_collected, is_sleeping) && !is_sleeping {
+            self.new_textures = 0;
+        }
+        if is_sleeping && self.new_textures >= MANY_TEXTURES {
+            self.new_textures = 0;
+            self.is_garbage_collected = false;
+            // It doesn't tell how much of that is missing until it begins
+            for _ in 0..100_000 {
+                if arena.metrics().allocation_debt() > 0.0 {
+                    break;
+                }
+                arena.metrics().adjust_debt(10.0 * STEP);
+            }
+            arena.collect_debt();
+        }
+        loop {
+            if arena.collection_phase() == CollectionPhase::Sleeping {
+                return false;
+            }
+            if Instant::now() >= until {
+                return true;
+            }
+            arena.metrics().adjust_debt(STEP);
+            arena.collect_debt();
+        }
+    }
+
+    /// Collects all garbage at once. This can take a while.
+    pub fn collect_all_garbage(&mut self) {
+        self.gc_arena.borrow_mut().finish_cycle();
+    }
+
+    /// Lets go of the textures of bitmaps that weren't rendered for so many frames. They are made again
+    /// when they are needed.
+    pub fn release_textures(&mut self, frames: u32) {
+        self.mutate_with_update_context(|context| {
+            context.library.release_textures(frames, context.gc_context);
+        });
+    }
+
+    /// Lets go of the memory for data that can be loaded from files again. This is meant for when the
+    /// movie has just finished with something that needed a lot of it, such as making a new scene.
+    pub fn release_file_data(&mut self) {
+        self.mutate_with_update_context(|context| {
+            for movie in context.library.known_movies() {
+                movie.release_data();
+            }
+        });
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -2657,6 +2999,7 @@ pub struct PlayerBuilder {
     stub_report_output: Option<std::path::PathBuf>,
     avm2_early_binding_enabled: bool,
     avm2_dse_enabled: bool,
+    avm2_memo_settings: MemoSettings,
     #[cfg(feature = "default_font")]
     default_font: bool,
 }
@@ -2717,6 +3060,7 @@ impl PlayerBuilder {
             stub_report_output: None,
             avm2_early_binding_enabled: true,
             avm2_dse_enabled: true,
+            avm2_memo_settings: Default::default(),
             #[cfg(feature = "default_font")]
             default_font: true,
         }
@@ -2963,6 +3307,12 @@ impl PlayerBuilder {
         self
     }
 
+    /// Configures which methods' results are kept, so that they don't have to run again.
+    pub fn with_avm2_memo_settings(mut self, settings: MemoSettings) -> Self {
+        self.avm2_memo_settings = settings;
+        self
+    }
+
     #[cfg(feature = "default_font")]
     pub fn with_default_font(mut self, value: bool) -> Self {
         self.default_font = value;
@@ -3127,18 +3477,26 @@ impl PlayerBuilder {
                     RunState::Suspended
                 },
                 needs_render: true,
+                tracks_motion: false,
+                frames_run: 0,
+                frames_rendered: 0,
+                motion_frame: 0,
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
                 allow_networking: self.allow_networking,
                 compatibility_rules: self.compatibility_rules.clone(),
+                new_textures: 0,
+                is_garbage_collected: true,
+                window_fitter: None,
+                scene_zoom: SceneZoom::default(),
                 stub_tracker: StubCollection::new(),
                 notification_sender: self.notification_sender,
                 #[cfg(feature = "egui")]
                 debug_ui: Default::default(),
 
                 // GC data
-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
+                gc_arena: Rc::new(RefCell::new(GcArena::new(GC_PACING, |gc_context| {
                     Self::create_gc_root(
                         gc_context,
                         player_version,
@@ -3200,6 +3558,7 @@ impl PlayerBuilder {
                     early_binding_enabled: self.avm2_early_binding_enabled,
                     dse_enabled: self.avm2_dse_enabled,
                 });
+            context.avm2.set_memo_settings(self.avm2_memo_settings);
 
             Avm1::load_player_globals(context);
             Avm2::load_player_globals(context);
@@ -3268,11 +3627,20 @@ fn run_mouse_pick<'gc>(
     context: &mut UpdateContext<'gc>,
     require_button_mode: bool,
 ) -> Option<InteractiveObject<'gc>> {
+    pick_at(context, *context.mouse_position, require_button_mode)
+}
+
+/// What the mouse would point at if it was at this place of the stage.
+pub(crate) fn pick_at<'gc>(
+    context: &mut UpdateContext<'gc>,
+    point: Point<Twips>,
+    require_button_mode: bool,
+) -> Option<InteractiveObject<'gc>> {
     context.stage.iter_render_list().rev().find_map(|level| {
         level.as_interactive().and_then(|l| {
             if l.as_displayobject().movie().is_action_script_3() {
                 let pick = l
-                    .mouse_pick_avm2(context, *context.mouse_position, require_button_mode)
+                    .mouse_pick_avm2(context, point, require_button_mode)
                     .combine_with_parent(context.stage.into());
 
                 if let Avm2MousePick::Hit(target) = pick {
@@ -3287,7 +3655,7 @@ fn run_mouse_pick<'gc>(
                     None
                 }
             } else {
-                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
+                l.mouse_pick_avm1(context, point, require_button_mode)
             }
         })
     })

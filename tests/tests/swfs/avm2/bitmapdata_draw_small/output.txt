@@ -1,0 +1,35 @@
+smaller: the same
+smaller, onto opaque: the same
+smaller, opaque: the same
+smaller, opaque, onto opaque: the same
+smaller, between pixels: the same
+smaller, between pixels, onto opaque: the same
+smaller, between pixels, opaque: the same
+smaller, between pixels, opaque, onto opaque: the same
+larger: the same
+larger, onto opaque: the same
+larger, opaque: the same
+larger, opaque, onto opaque: the same
+mirrored: the same
+mirrored, onto opaque: the same
+mirrored, opaque: the same
+mirrored, opaque, onto opaque: the same
+rotated: the same
+rotated, onto opaque: the same
+rotated, opaque: the same
+rotated, opaque, onto opaque: the same
+skewed: the same
+skewed, onto opaque: the same
+skewed, opaque: the same
+skewed, opaque, onto opaque: the same
+partly outside: the same
+partly outside, onto opaque: the same
+partly outside, opaque: the same
+partly outside, opaque, onto opaque: the same
+filter: grey: the same
+filter in place: grey: the same
+filter: tint: the same
+filter in place: tint: the same
+filter: alpha from color: the same
+filter in place: alpha from color: the same
+nothing to draw: 0

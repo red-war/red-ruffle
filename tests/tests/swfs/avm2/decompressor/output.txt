@@ -1,0 +1,49 @@
+// It does what it should
+0 3135 0 right
+0 3000 0 right
+0 12 0 right
+0 0 0 right
+0 122780 0 right
+0 3135 0 right
+// The next one needs a new object
+0 3135 0 right
+// Something follows the data
+0 3135 0 right
+position: 3
+// There is something in the output already
+0
+before abcabcabcabc 7
+// The output is kept
+0 12 5
+// The data ends too early
+Error: The data ends too early
+// The data is wrong
+Error: There is no such code
+0 12 0 right
+// There is no data
+Error 1009
+// It keeps count
+0 12 0 right
+count: 1
+0 12 0 right
+count: 2
+0 12 0 right
+count: 3
+// It counts all of them together
+0 12 0 right
+count: 1
+0 12 0 right
+count: 2
+0 12 0 right
+count: 3
+// It adds a byte
+0 13 0 different at 12
+0 3136 0 different at 3135
+// It returns the length
+12 12 0 right
+3135 3135 0 right
+// It moves the position of the data
+0 12 0 right
+position: 7
+0 12 0 right
+position: 7

@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeTo;
 use std::time::Duration;
 use timestamp::TimerTimestamp;
+use web_time::Instant;
 
 /// The key of an active timer, which orders timers by the time when they should
 /// fire and their sequence numbers.
@@ -69,12 +70,17 @@ pub struct Timers<'gc> {
     /// The current global time.
     #[collect(require_static)]
     current_time: TimerTimestamp,
+
+    /// When `current_time` was last updated, or `None` while the player is paused.
+    #[collect(require_static)]
+    last_update: Option<Instant>,
 }
 
 impl<'gc> Timers<'gc> {
     /// Ticks all timers and runs necessary callbacks.
     pub fn update_timers(context: &mut UpdateContext<'gc>, dt: FloatDuration) -> Option<f64> {
         context.timers.current_time += dt.to_std();
+        context.timers.last_update = Some(Instant::now());
 
         if context.timers.is_empty() {
             return None;
@@ -245,6 +251,9 @@ impl<'gc> Timers<'gc> {
     /// The minimum interval we allow for timers.
     const MIN_INTERVAL: i32 = 10;
 
+    /// How far `current_time` may fall behind before new timers take it into account.
+    const MAX_LAG: Duration = Duration::from_millis(100);
+
     /// Creates a new `Timers` collection.
     pub fn new() -> Self {
         Self {
@@ -253,7 +262,18 @@ impl<'gc> Timers<'gc> {
             last_id: 0,
             last_sequence: 0,
             current_time: TimerTimestamp::ZERO,
+            last_update: None,
         }
+    }
+
+    /// Has some time pass that won't be part of any update, because there are no frames for it.
+    pub fn skip(&mut self, dt: Duration) {
+        self.current_time += dt;
+    }
+
+    /// Tells the timers whether the player is running. No time passes for them otherwise.
+    pub fn set_running(&mut self, running: bool) {
+        self.last_update = running.then(Instant::now);
     }
 
     /// Whether there are no timers active.
@@ -306,13 +326,21 @@ impl<'gc> Timers<'gc> {
         // SANITY: Set a minimum interval so we don't spam too much.
         let interval = Duration::from_millis(interval.max(Self::MIN_INTERVAL) as u64);
 
+        // `current_time` stands still while a script runs. If one runs for long, timers that
+        // it creates would seem to have started before it, and fire as soon as it ends.
+        let lag = self
+            .last_update
+            .map(|last_update| last_update.elapsed())
+            .filter(|lag| *lag > Self::MAX_LAG)
+            .unwrap_or_default();
+
         let timer = Timer(Gc::new(
             mc,
             TimerData {
                 id,
                 callback,
                 key: Cell::new(TimerKey {
-                    tick_time: self.current_time + interval,
+                    tick_time: self.current_time + lag + interval,
                     sequence: 0,
                 }),
                 interval: Cell::new(interval),

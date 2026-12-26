@@ -145,7 +145,7 @@ impl Avm2ObjectWindow {
                                 encoder.set_depth(png::BitDepth::Eight);
                                 if let Err(e) = encoder.write_header().and_then(|mut w| {
                                     w.write_image_data(
-                                        bmd.sync(activation.context.renderer)
+                                        &bmd.sync(activation.context.renderer)
                                             .borrow()
                                             .pixels_rgba(),
                                     )
@@ -265,8 +265,7 @@ impl Avm2ObjectWindow {
         let mut entries: Vec<(Cow<'gc, str>, Namespace<'gc>, Property)> = object
             .vtable()
             .resolved_traits()
-            .iter()
-            .map(|(name, ns, prop)| (name.as_wstr().to_utf8_lossy(), ns, *prop))
+            .map(|(name, ns, prop)| (name.as_wstr().to_utf8_lossy(), ns, prop))
             .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 

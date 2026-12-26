@@ -632,7 +632,7 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_has_background(self, has_background: bool) {
         self.set_flag(EditTextFlag::HAS_BACKGROUND, has_background);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     pub fn background_color(self) -> Color {
@@ -641,7 +641,7 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_background_color(self, background_color: Color) {
         self.0.background_color.set(background_color);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     pub fn has_border(self) -> bool {
@@ -650,7 +650,7 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_has_border(self, has_border: bool) {
         self.set_flag(EditTextFlag::BORDER, has_border);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     pub fn border_color(self) -> Color {
@@ -659,7 +659,7 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_border_color(self, border_color: Color) {
         self.0.border_color.set(border_color);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     pub fn condense_white(self) -> bool {
@@ -956,7 +956,7 @@ impl<'gc> EditText<'gc> {
             autosize_bounds.set_height(height);
         }
         self.0.autosize_lazy_bounds.set(Some(autosize_bounds));
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     /// Apply lazily calculated autosize bounds.
@@ -1533,7 +1533,7 @@ impl<'gc> EditText<'gc> {
         }
 
         if old_selection != self.0.selection.get() {
-            self.invalidate_cached_bitmap();
+            self.check_cached_bitmap();
         }
     }
 
@@ -1584,7 +1584,7 @@ impl<'gc> EditText<'gc> {
 
     pub fn set_hscroll(self, hscroll: f64) {
         self.0.hscroll.set(hscroll);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     pub fn scroll(self) -> usize {
@@ -1611,7 +1611,7 @@ impl<'gc> EditText<'gc> {
             false
         } else {
             self.on_scroller(programmatic, context);
-            self.invalidate_cached_bitmap();
+            self.check_cached_bitmap();
             true
         }
     }
@@ -1866,6 +1866,10 @@ impl<'gc> EditText<'gc> {
     }
 
     pub fn ime(self, event: ImeEvent, context: &mut UpdateContext<'gc>) {
+        if !self.is_editable() {
+            return;
+        }
+
         match event {
             ImeEvent::Preedit(text, _) if text.is_empty() => self.ensure_ime_finished(context),
             ImeEvent::Preedit(text_utf8, cursor_utf8) => {
@@ -1900,18 +1904,27 @@ impl<'gc> EditText<'gc> {
                 });
                 self.set_selection(new_selection);
             }
-            ImeEvent::Commit(text) => self.text_input(text, context),
+            ImeEvent::Commit(text) => {
+                self.ensure_ime_finished(context);
+                self.text_input(text, context);
+            }
         };
     }
 
     fn ensure_ime_started(self, context: &mut UpdateContext<'gc>) -> ImeData {
-        if let Some(ime_data) = self.0.ime_data.borrow().clone() {
+        // Scripts can make the text shorter at any time, for example to remove a hint once the text
+        // field has the focus.
+        let length = self.text_length();
+        if let Some(mut ime_data) = self.0.ime_data.borrow().clone() {
+            ime_data.ime_start = ime_data.ime_start.min(length);
+            ime_data.ime_end = ime_data.ime_end.min(length);
             return ime_data;
         }
 
-        let selection = self.selection().unwrap_or_else(|| {
-            TextSelection::for_position(self.0.text_spans.borrow().text().len())
-        });
+        let mut selection = self
+            .selection()
+            .unwrap_or_else(|| TextSelection::for_position(length));
+        selection.clamp(length);
         self.replace_text(selection.start(), selection.end(), WStr::empty(), context);
 
         let ime_data = ImeData {
@@ -2635,7 +2648,7 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         self.apply_autosize_bounds();
         let offset = self.bounds_x_offset();
         self.base().set_x(x - offset);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn y(self) -> Twips {
@@ -2647,7 +2660,7 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         self.apply_autosize_bounds();
         let offset = self.bounds_y_offset();
         self.base().set_y(y - offset);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn width(self) -> f64 {
@@ -2684,17 +2697,13 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
 
     fn set_matrix(self, matrix: Matrix) {
         self.base().set_matrix(matrix);
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         self.apply_autosize_bounds();
 
-        if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
-        {
+        if !self.is_in_view(context) {
             // Off-screen; culled
             return;
         }

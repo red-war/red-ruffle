@@ -14,7 +14,7 @@ pub use font_like::{EvalParameters, FontLike, GlyphResolution};
 pub use font_renderer::FontRenderer;
 pub use font_renderer::FontRendererGlyphSource;
 pub use font_set::FontSet;
-pub use glyph::Glyph;
+pub use glyph::{Glyph, GlyphOutline};
 pub use text_render_settings::TextRenderSettings;
 
 use crate::font::glyph::GlyphRef;
@@ -23,6 +23,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::Avm2Enum;
 use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use swf::Twips;
 
 pub use swf::TextGridFit;
@@ -131,7 +132,7 @@ pub(crate) enum GlyphSource {
         metrics: FontMetrics,
     },
     FontFace {
-        face: FontFace,
+        face: Rc<FontFace>,
         metrics: FontMetrics,
     },
     ExternalRenderer(FontRendererGlyphSource),
@@ -337,9 +338,23 @@ impl<'gc> Font<'gc> {
         font_type: FontType,
     ) -> Result<Font<'gc>, ttf_parser::FaceParsingError> {
         let face = FontFace::new(data, font_index)?;
+        Ok(Self::from_font_face(
+            gc_context,
+            descriptor,
+            Rc::new(face),
+            font_type,
+        ))
+    }
+
+    pub fn from_font_face(
+        gc_context: &Mutation<'gc>,
+        descriptor: FontDescriptor,
+        face: Rc<FontFace>,
+        font_type: FontType,
+    ) -> Font<'gc> {
         let metrics = face.metrics();
 
-        Ok(Font(Gc::new(
+        Font(Gc::new(
             gc_context,
             FontData {
                 glyphs: GlyphSource::FontFace { metrics, face },
@@ -348,19 +363,23 @@ impl<'gc> Font<'gc> {
                 has_layout: true,
                 is_define_font_1: false,
             },
-        )))
+        ))
     }
 
-    pub fn from_font1_tag(
-        gc_context: &Mutation<'gc>,
-        renderer: &mut dyn RenderBackend,
-        tag: swf::Font1,
-    ) -> Font<'gc> {
+    /// The font face that this gets its glyphs from, if it does.
+    pub fn font_face(self) -> Option<Rc<FontFace>> {
+        match &self.0.glyphs {
+            GlyphSource::FontFace { face, .. } => Some(face.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn from_font1_tag(gc_context: &Mutation<'gc>, tag: swf::Font1<GlyphOutline>) -> Font<'gc> {
         let glyphs: Vec<_> = tag
             .glyphs
             .into_iter()
             .map(|shape_records| {
-                let glyph = Glyph::from_swf(
+                Glyph::from_swf(
                     '\0',
                     swf::Glyph {
                         shape_records,
@@ -368,9 +387,7 @@ impl<'gc> Font<'gc> {
                         advance: 0,
                         bounds: None,
                     },
-                );
-                glyph.glyph_render_data(renderer);
-                glyph
+                )
             })
             .collect();
 
@@ -401,7 +418,7 @@ impl<'gc> Font<'gc> {
     pub fn from_font2_tag(
         gc_context: &Mutation<'gc>,
         renderer: &mut dyn RenderBackend,
-        tag: swf::Font2,
+        tag: swf::Font2<'_, impl Into<GlyphOutline>>,
         encoding: &'static swf::Encoding,
         font_type: FontType,
     ) -> Font<'gc> {
@@ -425,10 +442,17 @@ impl<'gc> Font<'gc> {
                 let character = char::from_u32(code as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
                 code_point_to_glyph.insert(code, index);
 
+                let swf_glyph = swf::Glyph {
+                    shape_records: swf_glyph.shape_records.into(),
+                    code,
+                    advance: swf_glyph.advance,
+                    bounds: swf_glyph.bounds,
+                };
                 let glyph = Glyph::from_swf(character, swf_glyph);
 
-                // Eager-load ASCII characters.
-                if code < 128 {
+                // Eager-load ASCII characters. Movies can have many fonts and only use a few glyphs of
+                // each, so those are loaded once they are needed.
+                if code < 128 && font_type == FontType::Device {
                     glyph.glyph_render_data(renderer);
                 }
 

@@ -1,0 +1,13 @@
+// Without a ground that's known, everything counts
+100 x 50
+140 x 50
+100 x 60
+// With it, nothing else does
+100 x 50
+100 x 50
+100 x 50
+// The map can still be made larger
+200 x 150
+// Its parts and what it's in are as usual
+60 x 10
+260 x 630

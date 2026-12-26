@@ -5,7 +5,9 @@ use crate::avm2::class::Class;
 use crate::avm2::dynamic_map::{DynamicKey, DynamicMap};
 use crate::avm2::error;
 use crate::avm2::index::{ArrayIndex, parse_u32_index};
-use crate::avm2::object::{ClassObject, Object, TObject};
+use crate::avm2::memo::{Part, Readers, is_same};
+use crate::avm2::method::Method;
+use crate::avm2::object::{ClassObject, FunctionObject, Object, TObject};
 use crate::avm2::value::Value;
 use crate::avm2::vtable::VTable;
 use crate::avm2::{Error, Multiname, QName};
@@ -20,6 +22,7 @@ use std::cell::{Ref, RefMut};
 use std::fmt::Debug;
 
 /// A class instance allocator that allocates `ScriptObject`s.
+#[inline(never)] // Has it have a single address, see `Activation::watch_construction`
 pub fn scriptobject_allocator<'gc>(
     class: ClassObject<'gc>,
     activation: &mut Activation<'_, 'gc>,
@@ -74,19 +77,40 @@ pub struct ScriptObjectData<'gc> {
 
     /// The table used for non-dynamic property lookups.
     vtable: Lock<VTable<'gc>>,
+
+    /// The first in a linked list of the methods bound to this object.
+    bound_methods: Lock<Option<FunctionObject<'gc>>>,
+
+    /// The kept results that rely on what's in this object, which have to know about any changes.
+    readers: Lock<Option<Gc<'gc, Readers<'gc>>>>,
 }
 
 impl<'gc> TObject<'gc> for ScriptObject<'gc> {
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>> {
         self.0
     }
+
+    fn get_index_property(self, index: ArrayIndex) -> Option<Value<'gc>> {
+        self.base().get_dynamic_index(index)
+    }
+
+    fn set_index_property(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        index: ArrayIndex,
+        value: Value<'gc>,
+    ) -> Option<Result<(), Error<'gc>>> {
+        self.base()
+            .set_dynamic_index(index, value, activation.gc())
+            .then_some(Ok(()))
+    }
 }
 
-pub fn maybe_int_property(name: AvmString<'_>) -> DynamicKey<'_> {
-    // Due to a quirk in avmplus, only values that fit in 28 bits are considered
-    // to be integers. Other values remain strings.
-    const MAX_U28: u32 = 2u32.pow(28) - 1;
+/// Due to a quirk in avmplus, only values that fit in 28 bits are considered
+/// to be integers. Other values remain strings.
+const MAX_U28: u32 = 2u32.pow(28) - 1;
 
+pub fn maybe_int_property(name: AvmString<'_>) -> DynamicKey<'_> {
     if let Some(val) = parse_u32_index(&name, MAX_U28) {
         DynamicKey::Uint(val)
     } else {
@@ -102,6 +126,14 @@ impl<'gc> ScriptObject<'gc> {
         let object_class = context.avm2.classes().object;
 
         ScriptObject(Gc::new(context.gc(), ScriptObjectData::new(object_class))).into()
+    }
+
+    /// Creates another instance of the same class with the same properties.
+    pub fn copy(self, mc: &Mutation<'gc>) -> Self {
+        let mut data = ScriptObjectData::clone(&self.0);
+        data.bound_methods = Lock::new(None);
+        data.readers = Lock::new(None);
+        Self(Gc::new(mc, data))
     }
 
     /// Construct an instance with a possibly-none class and proto chain.
@@ -165,6 +197,8 @@ impl<'gc> ScriptObjectData<'gc> {
             proto: Lock::new(proto),
             instance_class,
             vtable: Lock::new(vtable),
+            bound_methods: Lock::new(None),
+            readers: Lock::new(None),
         }
     }
 }
@@ -173,6 +207,33 @@ impl<'gc> ScriptObjectData<'gc> {
 pub struct ScriptObjectWrapper<'gc>(pub Gc<'gc, ScriptObjectData<'gc>>);
 
 impl<'gc> ScriptObjectWrapper<'gc> {
+    /// The function object for the given method of this object, if there has been one before.
+    pub fn bound_method(self, method: Method<'gc>) -> Option<FunctionObject<'gc>> {
+        std::iter::successors(self.0.bound_methods.get(), |f| f.next_bound_method())
+            .find(|f| f.executable().as_method() == method)
+    }
+
+    pub fn add_bound_method(self, mc: &Mutation<'gc>, function: FunctionObject<'gc>) {
+        function.set_next_bound_method(self.0.bound_methods.get(), mc);
+        unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).set(Some(function));
+    }
+
+    pub fn readers(self) -> Option<Gc<'gc, Readers<'gc>>> {
+        self.0.readers.get()
+    }
+
+    pub fn set_readers(self, readers: Gc<'gc, Readers<'gc>>, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), ScriptObjectData, readers).set(Some(readers));
+    }
+
+    /// To be called before the given part of this object changes.
+    #[inline(always)]
+    pub fn note_change(self, part: Part, mc: &Mutation<'gc>) {
+        if let Some(readers) = self.readers() {
+            Readers::note_change(readers, part, mc);
+        }
+    }
+
     /// Retrieve the values stored directly on this ScriptObjectData.
     pub fn values(&self) -> Ref<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>> {
         self.0.values.borrow()
@@ -182,6 +243,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         &self,
         mc: &Mutation<'gc>,
     ) -> RefMut<'_, DynamicMap<DynamicKey<'gc>, Value<'gc>>> {
+        self.note_change(Part::CONTENTS, mc);
         unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
     }
 
@@ -243,10 +305,46 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
         // Unbelievably cursed special case in avmplus:
         // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/ScriptObject.cpp#L311-L315
-        let key = maybe_int_property(local_name);
-
-        self.values_mut(activation.gc()).insert(key, value);
+        self.set_value(maybe_int_property(local_name), value, activation.gc());
         Ok(())
+    }
+
+    /// Looks up a dynamic property with a number as its name. Returns `None` if there isn't any, or
+    /// if this could be the name of something else.
+    pub fn get_dynamic_index(self, index: ArrayIndex) -> Option<Value<'gc>> {
+        let key = self.index_key(index)?;
+        self.values().get(&key).map(|property| property.value)
+    }
+
+    /// Sets a dynamic property with a number as its name. Returns whether that was possible.
+    pub fn set_dynamic_index(
+        self,
+        index: ArrayIndex,
+        value: Value<'gc>,
+        mc: &Mutation<'gc>,
+    ) -> bool {
+        let Some(key) = self.index_key(index).filter(|_| !self.is_sealed()) else {
+            return false;
+        };
+        self.set_value(key, value, mc);
+        true
+    }
+
+    fn index_key(self, index: ArrayIndex) -> Option<DynamicKey<'gc>> {
+        let index = index.as_usize() as u32;
+        (index <= MAX_U28 && !self.vtable().has_index_traits()).then_some(DynamicKey::Uint(index))
+    }
+
+    fn set_value(self, key: DynamicKey<'gc>, value: Value<'gc>, mc: &Mutation<'gc>) {
+        // Not even kept results have to know about it if nothing changes
+        if self.readers().is_some()
+            && let Some(property) = self.values().get(&key)
+            && is_same(property.value, value)
+        {
+            return;
+        }
+
+        self.values_mut(mc).insert(key, value);
     }
 
     pub fn delete_property_local(self, mc: &Mutation<'gc>, multiname: &Multiname<'gc>) -> bool {
@@ -276,6 +374,12 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     /// Set a slot by its index.
     pub fn set_slot(self, id: usize, value: Value<'gc>, mc: &Mutation<'gc>) {
+        if let Some(readers) = self.readers()
+            && !is_same(self.get_slot(id), value)
+        {
+            Readers::note_change(readers, Part::slot(id), mc);
+        }
+
         let slots_write = field!(Gc::write(mc, self.0), ScriptObjectData, slots).as_deref();
 
         slots_write[id].unlock().set(value);
@@ -300,6 +404,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     }
 
     pub fn set_proto(&self, mc: &Mutation<'gc>, proto: Object<'gc>) {
+        self.note_change(Part::CONTENTS, mc);
         unlock!(Gc::write(mc, self.0), ScriptObjectData, proto).set(Some(proto));
     }
 

@@ -30,10 +30,12 @@ use crate::input::InputManager;
 use crate::library::Library;
 use crate::loader::LoadManager;
 use crate::local_connection::LocalConnections;
+use crate::motion::Motion;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player::PostFrameCallback;
 use crate::player::{MouseData, Player, PlayerRuntime};
+use crate::sides::Sides;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::HasStringContext;
@@ -599,11 +601,24 @@ pub struct RenderContext<'a, 'gc> {
     /// The transform stack controls the matrix and color transform as we traverse the display hierarchy.
     pub transform_stack: &'a mut TransformStack,
 
-    /// Whether we're rendering offscreen. This can disable some logic like Ruffle-side render culling
-    pub is_offscreen: bool,
+    /// The part of the frame that can be seen, taking masks into account. Whatever lies outside
+    /// is left out.
+    ///
+    /// This is `None` when rendering offscreen, where everything has to be there.
+    pub visible_bounds: Option<Rectangle<Twips>>,
+
+    /// What is known about the room beside the stage, if there's any and it matters here.
+    pub sides: Option<Sides>,
+
+    /// How what is being rendered has moved, if the renderer wants to know that.
+    pub motion: Option<Motion>,
 
     /// Whether to use cacheAsBitmap, vs drawing everything explicitly
     pub use_bitmap_cache: bool,
+
+    /// Whether to stretch what is cached if it has another size now, rather than to draw it again. That's for when the size is
+    /// about to change many times.
+    pub stretch_bitmap_cache: bool,
 
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
@@ -618,6 +633,24 @@ impl<'gc> RenderContext<'_, 'gc> {
     #[inline(always)]
     pub fn gc(&self) -> &'gc Mutation<'gc> {
         self.gc_context
+    }
+
+    /// Changes the motion for what follows. The previous one has to be set again afterwards.
+    pub fn set_motion(&mut self, motion: Option<Motion>) {
+        let to_previous =
+            |motion: Option<Motion>| motion.map_or(Matrix::IDENTITY, |motion| motion.to_previous());
+        let new = to_previous(motion);
+        if new != to_previous(self.motion) {
+            self.commands.motion(new);
+        }
+        self.motion = motion;
+    }
+
+    /// Whether anything can be seen of an object with the given bounds, which have to be in the
+    /// coordinates of the frame.
+    pub fn is_visible(&self, bounds: &Rectangle<Twips>) -> bool {
+        self.visible_bounds
+            .is_none_or(|visible| visible.intersects(bounds))
     }
 
     /// Draw a rectangle outline.

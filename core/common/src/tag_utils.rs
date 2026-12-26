@@ -1,10 +1,12 @@
+use crate::file_store::Bytes;
 use crate::sandbox::SandboxType;
 
-use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use gc_arena::{Collect, Finalization, Gc, GcWeak, Mutation};
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::Arc;
+use swf::read::{SwfStart, decompress_swf_body, read_swf_header};
 use swf::{Fixed8, HeaderExt, Rectangle, Twips};
 use url::Url;
 
@@ -26,6 +28,11 @@ impl<'gc> SwfMovie<'gc> {
 
     pub fn as_ptr(self) -> *const SwfMovieData {
         Gc::as_ptr(self.0)
+    }
+
+    /// Whether the garbage collector hasn't found anything that refers to this movie.
+    pub fn is_dead(self, fc: &Finalization<'gc>) -> bool {
+        Gc::is_dead(fc, self.0)
     }
 
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
@@ -66,10 +73,44 @@ impl<'gc> SwfMovieWeak<'gc> {
     }
 }
 
-// Bundles the a data buffer with its SWF version, so `SwfSlice::read_from` can construct
-// a reader (which needs to specify the SWF version) without having access to the full
-// `SwfMovieData`.
-type SwfBufAndVersion = (Vec<u8>, u8);
+/// The uncompressed data of a movie. This has its SWF version, so `SwfSlice::read_from` can construct
+/// a reader (which needs to specify the SWF version) without having access to the full
+/// `SwfMovieData`.
+#[derive(Collect, Debug)]
+#[collect(require_static)]
+struct SwfContent {
+    bytes: Bytes,
+
+    /// Where the tags start. The header comes before them.
+    offset: usize,
+    version: u8,
+}
+
+impl SwfContent {
+    fn new(data: Vec<u8>, version: u8) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Bytes::Memory(data),
+            offset: 0,
+            version,
+        })
+    }
+}
+
+impl Deref for SwfContent {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.offset..]
+    }
+}
+
+/// Where some of the data of a movie is.
+#[derive(Clone, Copy, Debug)]
+pub struct DataRange {
+    start: u32,
+    len: u32,
+}
 
 /// An open, fully parsed SWF movie ready to play back, either in a Player or a
 /// MovieClip.
@@ -80,7 +121,7 @@ pub struct SwfMovieData {
     header: HeaderExt,
 
     /// Uncompressed SWF data (and version).
-    data: Arc<SwfBufAndVersion>,
+    data: Arc<SwfContent>,
 
     /// The URL the SWF was downloaded from.
     url: String,
@@ -129,7 +170,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: SwfContent::new(Vec::new(), header.version()),
             header,
             url,
             loader_url,
@@ -158,7 +199,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: SwfContent::new(Vec::new(), header.version()),
             header,
             compressed_len,
             url,
@@ -186,7 +227,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((compressed_data, header.version())),
+            data: SwfContent::new(compressed_data, header.version()),
             header,
             url,
             loader_url,
@@ -211,7 +252,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(movie_url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: SwfContent::new(Vec::new(), header.version()),
             header,
             url: movie_url,
             loader_url: None,
@@ -235,8 +276,14 @@ impl SwfMovieData {
         load_bytes_info: Option<LoadBytesInfo>,
     ) -> Result<Self, swf::error::Error> {
         let compressed_len = swf_data.len();
-        let swf_buf = swf::read::decompress_swf(swf_data)?;
-        let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
+        let start = SwfStart::read(swf_data)?;
+        let bytes =
+            Bytes::find_or_make("swf", &[swf_data], start.uncompressed_len as usize, || {
+                decompress_swf_body(swf_data).map(|(_, data)| data)
+            })?;
+        let (header, offset) = read_swf_header(start, &bytes)?;
+        let version = header.version();
+        let encoding = swf::SwfStr::encoding_for_version(version);
 
         // The loader SWF has full control over the tags of a SWF loaded using
         // `Loader.loadBytes`, so if we were to use the sandbox type declared in
@@ -245,11 +292,15 @@ impl SwfMovieData {
         // a child SWF with different sandboxing.
         let sandbox_type = load_bytes_info
             .map(|i| i.loader_sandbox_type)
-            .unwrap_or_else(|| SandboxType::infer(url.as_str(), &swf_buf.header));
+            .unwrap_or_else(|| SandboxType::infer(url.as_str(), &header));
 
         let mut movie = Self {
-            data: Arc::new((swf_buf.data, swf_buf.header.version())),
-            header: swf_buf.header,
+            data: Arc::new(SwfContent {
+                bytes,
+                offset,
+                version,
+            }),
+            header,
             url,
             loader_url,
             parameters: Vec::new(),
@@ -278,7 +329,7 @@ impl SwfMovieData {
         let header = HeaderExt::default_with_uncompressed_len(length as i32, stage_size);
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         let mut movie = Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: SwfContent::new(Vec::new(), header.version()),
             header,
             url,
             loader_url: None,
@@ -320,13 +371,36 @@ impl SwfMovieData {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data.0
+        &self.data
+    }
+
+    /// Lets go of the memory for the data, if it can be loaded again.
+    pub fn release_data(&self) {
+        self.data.bytes.release();
     }
 
     /// Returns the suggested string encoding for the given SWF version.
     /// For SWF version 6 and higher, this is always UTF-8.
     /// For SWF version 5 and lower, this is locale-dependent,
     /// and we default to WINDOWS-1252.
+    /// Returns where this slice is in the data.
+    ///
+    /// This function panics if the given slice is not a subslice of the data.
+    pub fn range_of(&self, slice: &[u8]) -> DataRange {
+        let data = self.data();
+        let start = (slice.as_ptr() as usize).checked_sub(data.as_ptr() as usize);
+        let start = start.filter(|start| start + slice.len() <= data.len());
+        DataRange {
+            start: start.expect("This has to be data of the movie") as u32,
+            len: slice.len() as u32,
+        }
+    }
+
+    /// Returns some of the data.
+    pub fn slice(&self, range: DataRange) -> &[u8] {
+        &self.data()[range.start as usize..][..range.len as usize]
+    }
+
     pub fn encoding(&self) -> &'static swf::Encoding {
         self.encoding
     }
@@ -418,7 +492,7 @@ impl Debug for SwfMovieData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwfMovieData")
             .field("header", &self.header)
-            .field("data", &self.data.0.len())
+            .field("data", &self.data.len())
             .field("url", &self.url)
             .field("loader_url", &self.loader_url)
             .field("parameters", &self.parameters)
@@ -434,7 +508,7 @@ impl Debug for SwfMovieData {
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
 pub struct SwfSlice {
-    entire_data: Arc<SwfBufAndVersion>,
+    entire_data: Arc<SwfContent>,
     pub start: usize,
     pub end: usize,
 }
@@ -484,7 +558,7 @@ impl SwfSlice {
     /// This function panics if the given slice is not a subslice of the current
     /// slice.
     pub fn to_subslice(&self, slice: &[u8]) -> Self {
-        let self_pval = self.entire_data.0.as_ptr() as usize;
+        let self_pval = self.entire_data.as_ptr() as usize;
         let slice_pval = slice.as_ptr() as usize;
 
         if (self_pval + self.start) <= slice_pval && slice_pval < (self_pval + self.end) {
@@ -503,8 +577,8 @@ impl SwfSlice {
     /// This function allows subslices outside the current slice to be formed,
     /// as long as they are valid subslices of the movie itself.
     pub fn to_unbounded_subslice(&self, slice: &[u8]) -> Self {
-        let self_pval = self.entire_data.0.as_ptr() as usize;
-        let self_len = self.entire_data.0.len();
+        let self_pval = self.entire_data.as_ptr() as usize;
+        let self_len = self.entire_data.len();
         let slice_pval = slice.as_ptr() as usize;
 
         if self_pval <= slice_pval && slice_pval < (self_pval + self_len) {
@@ -532,12 +606,12 @@ impl SwfSlice {
 
     /// Convert the SwfSlice into a standard data slice.
     pub fn data(&self) -> &[u8] {
-        &self.entire_data.0[self.start..self.end]
+        &self.entire_data[self.start..self.end]
     }
 
     /// Access the entire data of the movie backing this SwfSlice.
     pub fn entire_data(&self) -> &[u8] {
-        &self.entire_data.0
+        &self.entire_data
     }
 
     /// Checks if this slice is empty
@@ -549,7 +623,7 @@ impl SwfSlice {
     ///
     /// The `from` parameter is the offset to start reading the slice from.
     pub fn read_from(&self, from: u64) -> swf::read::Reader<'_> {
-        let swf_version = self.entire_data.1;
+        let swf_version = self.entire_data.version;
         swf::read::Reader::new(&self.data()[from as usize..], swf_version)
     }
 

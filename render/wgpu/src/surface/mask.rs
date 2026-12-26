@@ -1,4 +1,6 @@
 use enum_map::Enum;
+use ruffle_render::matrix::Matrix;
+use swf::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub enum MaskMode {
@@ -6,6 +8,23 @@ pub enum MaskMode {
     DrawMaskStencil,
     DrawMaskedContent,
     ClearMaskStencil,
+}
+
+/// How the contents of a mask are limited to its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskType {
+    Stencil,
+
+    /// For rectangles, which are common since text fields and scroll areas use them. This doesn't
+    /// have to draw anything, and works across render passes.
+    Scissor,
+}
+
+/// What is known so far about a mask that is being drawn.
+#[derive(Debug, Clone, Copy)]
+pub enum PendingMask {
+    Empty,
+    Rectangle(Color, Matrix),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,18 +41,12 @@ impl MaskState {
         }
     }
 
-    pub fn apply_stencil_reference(self, render_pass: &mut wgpu::RenderPass) {
+    pub fn stencil_reference(self) -> Option<u32> {
         match self.mode {
-            MaskMode::NoMask => {}
-            MaskMode::DrawMaskStencil => {
-                render_pass.set_stencil_reference(self.count - 1);
-            }
-            MaskMode::DrawMaskedContent => {
-                render_pass.set_stencil_reference(self.count);
-            }
-            MaskMode::ClearMaskStencil => {
-                render_pass.set_stencil_reference(self.count);
-            }
+            MaskMode::NoMask => None,
+            MaskMode::DrawMaskStencil => Some(self.count - 1),
+            MaskMode::DrawMaskedContent => Some(self.count),
+            MaskMode::ClearMaskStencil => Some(self.count),
         }
     }
 

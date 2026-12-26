@@ -238,7 +238,7 @@ impl<'gc> Avm2Button<'gc> {
             }
         }
 
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
 
         // We manually call `construct_frame` for `child` and `state_sprite` - normally
         // this would be done in the `DisplayObject` constructor, but SimpleButton does
@@ -285,7 +285,7 @@ impl<'gc> Avm2Button<'gc> {
 
     /// Change the rendered state of the button.
     pub fn set_state(self, context: &mut UpdateContext<'gc>, state: ButtonState) {
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
         self.0.state.set(state);
 
         for state in self.all_state_children(false) {
@@ -317,6 +317,18 @@ impl<'gc> Avm2Button<'gc> {
             ]
         };
         children.into_iter().filter_map(Lock::get)
+    }
+
+    /// Whether this button is constructed, and its states will stay idle.
+    ///
+    /// The states that aren't shown have no parent, so their children couldn't let the button know
+    /// if they had something to do again.
+    fn all_states_idle(self, is_idle: impl Fn(&DisplayObjectBase<'gc>) -> bool) -> bool {
+        !self.0.needs_frame_construction.get()
+            && self.all_state_children(false).all(|state| {
+                is_idle(&state.base())
+                    && (state.parent().is_some() || state.as_interactive().is_none())
+            })
     }
 
     /// Get the display object that represents a particular button state.
@@ -443,13 +455,20 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(false) {
-            state.enter_frame(context);
+            if !state.base().enter_frame_idle() {
+                state.enter_frame(context);
+            }
+        }
+        if self.all_states_idle(|state| state.enter_frame_idle()) {
+            self.base().set_enter_frame_idle();
         }
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(false) {
-            state.construct_frame(context);
+            if !state.base().construction_idle() {
+                state.construct_frame(context);
+            }
         }
 
         let needs_avm2_construction = self.0.object.get().is_none();
@@ -566,7 +585,12 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
-            state.run_frame_scripts(context);
+            if !state.base().construction_idle() {
+                state.run_frame_scripts(context);
+            }
+        }
+        if self.all_states_idle(|state| state.construction_idle()) {
+            self.base().set_construction_idle();
         }
     }
 

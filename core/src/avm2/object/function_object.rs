@@ -45,16 +45,27 @@ pub struct FunctionObjectData<'gc> {
     /// Executable code
     exec: BoundMethod<'gc>,
 
-    /// Attached prototype (note: not the same thing as base object's proto)
-    prototype: Lock<Option<Object<'gc>>>,
+    /// Attached prototype (note: not the same thing as base object's proto). It isn't made until
+    /// something asks for it, since that's rare.
+    prototype: Lock<Prototype<'gc>>,
+
+    /// The next one of the methods that are bound to the same object.
+    next_bound_method: Lock<Option<FunctionObject<'gc>>>,
+}
+
+#[derive(Clone, Collect, Copy)]
+#[collect(no_drop)]
+enum Prototype<'gc> {
+    /// This stands for a new `Object` whose constructor is the function.
+    NotMade,
+    Made(Option<Object<'gc>>),
 }
 
 impl<'gc> FunctionObject<'gc> {
     /// Construct a function from an ABC method and the current closure scope.
     ///
-    /// This associated constructor will also create and initialize an empty
-    /// `Object` prototype for the function. The given `receiver`, if supplied,
-    /// will override any user-specified `this` parameter.
+    /// The function gets an empty `Object` as its prototype. The given
+    /// `receiver`, if supplied, will override any user-specified `this` parameter.
     ///
     /// It is the caller's responsibility to ensure that the `receiver` passed
     /// to this method is not Value::Null or Value::Undefined.
@@ -65,27 +76,25 @@ impl<'gc> FunctionObject<'gc> {
         receiver: Option<Value<'gc>>,
         bound_superclass_object: Option<ClassObject<'gc>>,
     ) -> FunctionObject<'gc> {
-        let fn_class = context.avm2.classes().function;
         let exec = BoundMethod::from_method(method, scope, receiver, bound_superclass_object);
+        Self::from_bound_method(context, exec)
+    }
 
-        let es3_proto = ScriptObject::new_object(context);
+    pub fn from_bound_method(
+        context: &mut UpdateContext<'gc>,
+        exec: BoundMethod<'gc>,
+    ) -> FunctionObject<'gc> {
+        let fn_class = context.avm2.classes().function;
 
-        let function_object = FunctionObject(Gc::new(
+        FunctionObject(Gc::new(
             context.gc(),
             FunctionObjectData {
                 base: ScriptObjectData::new(fn_class),
                 exec,
-                prototype: Lock::new(Some(es3_proto)),
+                prototype: Lock::new(Prototype::NotMade),
+                next_bound_method: Lock::new(None),
             },
-        ));
-
-        let constructor_prop = istr!(context, "constructor");
-
-        // Set the constructor property on the prototype to point back to this function
-        es3_proto.set_dynamic_property(constructor_prop, function_object.into(), context.gc());
-        es3_proto.set_local_property_is_enumerable(context.gc(), constructor_prop, false);
-
-        function_object
+        ))
     }
 
     pub fn call(
@@ -104,6 +113,10 @@ impl<'gc> FunctionObject<'gc> {
         activation: &mut Activation<'_, 'gc>,
         arguments: FunctionArgs<'_, 'gc>,
     ) -> Result<Object<'gc>, Error<'gc>> {
+        if activation.context.avm2.memos.is_watching() {
+            activation.end_watch("constructs an object with a function")?;
+        }
+
         let method = self.0.exec.as_method();
         if method.bound_class().is_some() {
             // If the Method is class-bound, attempting to construct it throws
@@ -113,7 +126,7 @@ impl<'gc> FunctionObject<'gc> {
 
         let object_class = activation.avm2().classes().object;
 
-        let prototype = if let Some(proto) = self.prototype() {
+        let prototype = if let Some(proto) = self.prototype(activation.context) {
             proto
         } else {
             let proto = object_class.prototype();
@@ -139,12 +152,40 @@ impl<'gc> FunctionObject<'gc> {
         }
     }
 
-    pub fn prototype(self) -> Option<Object<'gc>> {
-        self.0.prototype.get()
+    pub fn prototype(self, context: &mut UpdateContext<'gc>) -> Option<Object<'gc>> {
+        if let Prototype::Made(prototype) = self.0.prototype.get() {
+            return prototype;
+        }
+
+        let es3_proto = ScriptObject::new_object(context);
+        let constructor_prop = istr!(context, "constructor");
+
+        // Set the constructor property on the prototype to point back to this function
+        es3_proto.set_dynamic_property(constructor_prop, self.into(), context.gc());
+        es3_proto.set_local_property_is_enumerable(context.gc(), constructor_prop, false);
+
+        self.set_prototype(Some(es3_proto), context.gc());
+        Some(es3_proto)
+    }
+
+    /// Returns the prototype unless there can't be any objects that have it.
+    pub fn used_prototype(self) -> Option<Object<'gc>> {
+        match self.0.prototype.get() {
+            Prototype::NotMade => None,
+            Prototype::Made(prototype) => prototype,
+        }
     }
 
     pub fn set_prototype(&self, proto: Option<Object<'gc>>, mc: &Mutation<'gc>) {
-        unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(proto);
+        unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(Prototype::Made(proto));
+    }
+
+    pub fn next_bound_method(self) -> Option<FunctionObject<'gc>> {
+        self.0.next_bound_method.get()
+    }
+
+    pub fn set_next_bound_method(self, next: Option<FunctionObject<'gc>>, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), FunctionObjectData, next_bound_method).set(next);
     }
 
     pub fn executable(&self) -> &BoundMethod<'gc> {

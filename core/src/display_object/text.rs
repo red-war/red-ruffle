@@ -132,15 +132,11 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
         } else {
             tracing::warn!("PlaceObject: expected text at character ID {}", id);
         }
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
-        {
+        if !self.is_in_view(context) {
             // Off-screen; culled
             return;
         }

@@ -1,21 +1,56 @@
 use crate::context::RenderContext;
 use crate::drawing::Drawing;
 use crate::font::FontAtlasGlyph;
+use crate::tag_utils::SwfSlice;
 use ruffle_render::backend::null::NullBitmapSource;
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefCell};
-use swf::{Point, Twips};
+use swf::{Point, ShapeRecord, Twips};
+
+/// The outline of a glyph from an SWF.
+#[derive(Debug, Clone)]
+pub enum GlyphOutline {
+    Records(Vec<ShapeRecord>),
+
+    /// Where the data of the movie has it. It's read from there once it's needed, which is never the
+    /// case for most glyphs of large fonts.
+    Data(SwfSlice),
+}
+
+impl GlyphOutline {
+    fn into_records(self) -> Vec<ShapeRecord> {
+        match self {
+            Self::Records(records) => records,
+            Self::Data(data) => {
+                let records = data.read_from(0).read_glyph_shape();
+                records.unwrap_or_else(|e| {
+                    tracing::warn!("Can't read the outline of a glyph: {e}");
+                    Vec::new()
+                })
+            }
+        }
+    }
+}
+
+impl From<Vec<ShapeRecord>> for GlyphOutline {
+    fn from(records: Vec<ShapeRecord>) -> Self {
+        Self::Records(records)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SwfGlyphShape {
+    shape: swf::Shape,
+    // Handle to registered shape, loaded lazily on first render of this glyph.
+    handle: Option<ShapeHandle>,
+}
 
 #[derive(Debug, Clone)]
 enum SwfGlyphOrShape {
-    Glyph(swf::Glyph),
-    Shape {
-        shape: swf::Shape,
-        // Handle to registered shape, loaded lazily on first render of this glyph.
-        handle: Option<ShapeHandle>,
-    },
+    Glyph(swf::Glyph<GlyphOutline>),
+    Shape(Box<SwfGlyphShape>),
     Poisoned,
 }
 
@@ -24,14 +59,20 @@ impl SwfGlyphOrShape {
         if let Self::Glyph(_) = self
             && let Self::Glyph(glyph) = core::mem::replace(self, Self::Poisoned)
         {
-            *self = Self::Shape {
+            let glyph = swf::Glyph {
+                shape_records: glyph.shape_records.into_records(),
+                code: glyph.code,
+                advance: glyph.advance,
+                bounds: glyph.bounds,
+            };
+            *self = Self::Shape(Box::new(SwfGlyphShape {
                 shape: ruffle_render::shape_utils::swf_glyph_to_shape(glyph),
                 handle: None,
-            };
+            }));
         }
 
         match self {
-            SwfGlyphOrShape::Shape { shape, handle } => (shape, handle),
+            SwfGlyphOrShape::Shape(shape) => (&mut shape.shape, &mut shape.handle),
             _ => unreachable!(),
         }
     }
@@ -136,7 +177,7 @@ impl Glyph {
         }
     }
 
-    pub fn from_swf(character: char, swf_glyph: swf::Glyph) -> Self {
+    pub fn from_swf(character: char, swf_glyph: swf::Glyph<GlyphOutline>) -> Self {
         Self {
             advance: Twips::new(swf_glyph.advance.into()),
             shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),

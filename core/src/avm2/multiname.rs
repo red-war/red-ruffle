@@ -3,13 +3,15 @@ use crate::avm2::QName;
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{make_error_1032, make_error_1080, make_error_1107};
 use crate::avm2::namespace::Namespace;
+use crate::avm2::property::Property;
 use crate::avm2::script::TranslationUnit;
 use crate::string::{AvmString, StringContext, WStr, WString};
 use bitflags::bitflags;
 use gc_arena::Gc;
 use gc_arena::{Collect, Mutation};
 use ruffle_macros::istr;
-use std::fmt::Debug;
+use std::cell::Cell;
+use std::fmt::{self, Debug};
 use std::ops::Deref;
 use swf::avm2::types::{Index, Multiname as AbcMultiname, NamespaceSet as AbcNamespaceSet};
 
@@ -88,7 +90,7 @@ bitflags! {
 /// process consists of searching each name space for a given name.
 ///
 /// The existence of a `name` of `None` indicates the `Any` name.
-#[derive(Clone, Debug, Collect)]
+#[derive(Clone, Collect)]
 #[collect(no_drop)]
 pub struct Multiname<'gc> {
     /// The list of namespaces that satisfy this multiname.
@@ -105,9 +107,40 @@ pub struct Multiname<'gc> {
 
     #[collect(require_static)]
     flags: MultinameFlags,
+
+    #[collect(require_static)]
+    trait_cache: TraitCache,
+}
+
+/// The trait that a multiname has led to in the vtable that it was looked up in most recently, by
+/// the id of that vtable.
+#[derive(Clone, Default)]
+struct TraitCache(Cell<(u32, Option<Property>)>);
+
+impl fmt::Debug for Multiname<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Multiname")
+            .field("ns", &self.ns)
+            .field("name", &self.name)
+            .field("param", &self.param)
+            .field("flags", &self.flags)
+            .finish()
+    }
 }
 
 impl<'gc> Multiname<'gc> {
+    /// Returns the trait that this leads to in the vtable with the given id, if that's what it was
+    /// looked up in most recently.
+    #[inline(always)]
+    pub fn cached_trait(&self, vtable_id: u32) -> Option<Option<Property>> {
+        let (id, property) = self.trait_cache.0.get();
+        (id == vtable_id).then_some(property)
+    }
+
+    pub fn cache_trait(&self, vtable_id: u32, property: Option<Property>) {
+        self.trait_cache.0.set((vtable_id, property));
+    }
+
     #[inline(always)]
     pub fn has_lazy_ns(&self) -> bool {
         self.flags.contains(MultinameFlags::HAS_LAZY_NS)
@@ -130,6 +163,7 @@ impl<'gc> Multiname<'gc> {
 
     pub fn set_is_attribute(&mut self, is_attribute: bool) {
         self.flags.set(MultinameFlags::ATTRIBUTE, is_attribute);
+        self.trait_cache = Default::default();
     }
 
     #[inline(always)]
@@ -218,6 +252,7 @@ impl<'gc> Multiname<'gc> {
                         .map(|v| v.into()),
                     param: None,
                     flags: MultinameFlags::IS_QNAME,
+                    trait_cache: Default::default(),
                 }
             }
             AbcMultiname::RTQName { name } | AbcMultiname::RTQNameA { name } => Self {
@@ -227,6 +262,7 @@ impl<'gc> Multiname<'gc> {
                     .map(|v| v.into()),
                 param: None,
                 flags: MultinameFlags::HAS_LAZY_NS | MultinameFlags::IS_QNAME,
+                trait_cache: Default::default(),
             },
             AbcMultiname::RTQNameL | AbcMultiname::RTQNameLA => Self {
                 ns: NamespaceSet::multiple(vec![], mc),
@@ -235,6 +271,7 @@ impl<'gc> Multiname<'gc> {
                 flags: MultinameFlags::HAS_LAZY_NS
                     | MultinameFlags::HAS_LAZY_NAME
                     | MultinameFlags::IS_QNAME,
+                trait_cache: Default::default(),
             },
             AbcMultiname::Multiname {
                 namespace_set,
@@ -250,6 +287,7 @@ impl<'gc> Multiname<'gc> {
                     .map(|v| v.into()),
                 param: None,
                 flags: MultinameFlags::HAS_MULTIPLE_NS,
+                trait_cache: Default::default(),
             },
             AbcMultiname::MultinameL { namespace_set }
             | AbcMultiname::MultinameLA { namespace_set } => Self {
@@ -257,6 +295,7 @@ impl<'gc> Multiname<'gc> {
                 name: None,
                 param: None,
                 flags: MultinameFlags::HAS_LAZY_NAME | MultinameFlags::HAS_MULTIPLE_NS,
+                trait_cache: Default::default(),
             },
             AbcMultiname::TypeName {
                 base_type,
@@ -333,7 +372,19 @@ impl<'gc> Multiname<'gc> {
             name,
             param: self.param,
             flags: self.flags & !(MultinameFlags::HAS_LAZY_NS | MultinameFlags::HAS_LAZY_NAME),
+            trait_cache: Default::default(),
         })
+    }
+
+    /// Fills in the name of a multiname that's only missing that.
+    pub fn with_local_name(&self, name: AvmString<'gc>) -> Self {
+        Self {
+            ns: self.ns,
+            name: Some(name),
+            param: self.param,
+            flags: self.flags & !MultinameFlags::HAS_LAZY_NAME,
+            trait_cache: Default::default(),
+        }
     }
 
     /// Indicates the any type (any name in any namespace).
@@ -343,6 +394,7 @@ impl<'gc> Multiname<'gc> {
             name: None,
             param: None,
             flags: Default::default(),
+            trait_cache: Default::default(),
         }
     }
 
@@ -353,6 +405,7 @@ impl<'gc> Multiname<'gc> {
             name: None,
             param: None,
             flags: MultinameFlags::ATTRIBUTE,
+            trait_cache: Default::default(),
         }
     }
 
@@ -362,6 +415,7 @@ impl<'gc> Multiname<'gc> {
             name: Some(name.into()),
             param: None,
             flags: Default::default(),
+            trait_cache: Default::default(),
         }
     }
 
@@ -372,6 +426,7 @@ impl<'gc> Multiname<'gc> {
             name: Some(name),
             param: None,
             flags: MultinameFlags::ATTRIBUTE,
+            trait_cache: Default::default(),
         }
     }
 
@@ -524,14 +579,17 @@ impl<'gc> Multiname<'gc> {
 
     pub fn set_ns(&mut self, ns: NamespaceSet<'gc>) {
         self.ns = ns;
+        self.trait_cache = Default::default();
     }
 
     pub fn set_single_namespace(&mut self, namespace: Namespace<'gc>) {
         self.ns = NamespaceSet::Single(namespace);
+        self.trait_cache = Default::default();
     }
 
     pub fn set_local_name(&mut self, name: AvmString<'gc>) {
         self.name = Some(name);
+        self.trait_cache = Default::default();
     }
 }
 
@@ -542,6 +600,7 @@ impl<'gc> From<QName<'gc>> for Multiname<'gc> {
             name: Some(q.local_name()),
             param: None,
             flags: Default::default(),
+            trait_cache: Default::default(),
         }
     }
 }

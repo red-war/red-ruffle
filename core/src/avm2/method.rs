@@ -7,22 +7,22 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
+use crate::avm2::memo::{Decoder, Memo, Shortcut, Trial};
 use crate::avm2::object::{ClassObject, FunctionObject};
-use crate::avm2::script::TranslationUnit;
+use crate::avm2::script::{AbcFile, AbcMethodBody, TranslationUnit};
 use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
-use gc_arena::lock::{OnceLock, RefLock};
+use gc_arena::lock::{Lock, OnceLock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
 use std::cell::RefMut;
 use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
-    AbcFile, Index, Method as AbcMethod, MethodBody as AbcMethodBody,
-    MethodFlags as AbcMethodFlags, MethodParam as AbcMethodParam,
+    Index, Method as AbcMethod, MethodFlags as AbcMethodFlags, MethodParam as AbcMethodParam,
 };
 
 /// Represents a function defined in Ruffle's code.
@@ -99,21 +99,25 @@ impl<'gc> ParamConfig<'gc> {
 #[collect(no_drop)]
 pub struct Method<'gc>(Gc<'gc, MethodData<'gc>>);
 
+type BoundMethods<'gc> = HashMap<ValueKey<'gc>, FunctionObject<'gc>>;
+
 #[derive(Collect)]
 #[collect(no_drop)]
 struct MethodData<'gc> {
     /// The translation unit this function was defined in.
     txunit: TranslationUnit<'gc>,
 
-    /// The underlying ABC file of the above translation unit.
-    #[collect(require_static)]
-    abc: Rc<AbcFile>,
-
     /// The ABC method this function uses.
     abc_method: u32,
 
     /// The ABC method body this function uses.
     abc_method_body: Option<u32>,
+
+    /// Taken from the ABC method and its body, as these are needed for each call.
+    #[collect(require_static)]
+    flags: AbcMethodFlags,
+    num_locals: u32,
+    max_stack: u32,
 
     method_kind: MethodKind<'gc>,
 
@@ -130,10 +134,13 @@ struct MethodData<'gc> {
     /// The class that this method is bound to.
     association: OnceLock<MethodAssociation<'gc>>,
 
-    /// Bound methods associated with this `Method`.
-    ///
-    /// TODO: This should be a weak map
-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
+    /// Bound methods associated with this `Method`, unless they are bound to an instance of a
+    /// class, see `ScriptObjectData::bound_methods`.
+    bound_methods: RefLock<Option<Box<BoundMethods<'gc>>>>,
+
+    /// Whether it's worth it to keep results of this method, and those that are kept.
+    trial: Trial,
+    memo: Lock<Option<Gc<'gc, Memo<'gc>>>>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -160,6 +167,36 @@ impl core::fmt::Debug for Method<'_> {
             .field("ptr", &Gc::as_ptr(self.0))
             .finish()
     }
+}
+
+/// What a method could do besides being run, going by what it takes and returns.
+fn possible_shortcut<'gc>(
+    signature: &[ParamConfig<'gc>],
+    return_type: Option<Gc<'gc, Multiname<'gc>>>,
+) -> Shortcut {
+    let is_named = |name: Option<Gc<'gc, Multiname<'gc>>>, expected: &[u8]| {
+        let name = name.and_then(|name| name.local_name());
+        name.is_some_and(|name| &name == expected)
+    };
+    let takes = |expected: &[&[u8]]| {
+        signature.len() == expected.len()
+            && (signature.iter().zip(expected))
+                .all(|(parameter, expected)| is_named(parameter.param_type_name, expected))
+    };
+
+    if is_named(return_type, b"ByteArray") {
+        if takes(&[b"String"]) {
+            return Shortcut::MaybeDecoder(Decoder::Base64);
+        }
+        if takes(&[b"ByteArray", b"ByteArray"]) {
+            return Shortcut::MaybeDecoder(Decoder::Xxtea);
+        }
+    } else if (is_named(return_type, b"int") || is_named(return_type, b"uint"))
+        && takes(&[b"ByteArray"])
+    {
+        return Shortcut::MaybeDecompressor;
+    }
+    Shortcut::None
 }
 
 impl<'gc> Method<'gc> {
@@ -189,6 +226,7 @@ impl<'gc> Method<'gc> {
         let return_type = txunit.pool_multiname_static_any(activation, method.return_type)?;
 
         let abc_method_body = method.body.map(|b| b.0);
+        let body = abc_method_body.and_then(|body| abc.method_bodies.get(body as usize));
 
         let mut all_params_unchecked = true;
         for param in &signature {
@@ -226,19 +264,28 @@ impl<'gc> Method<'gc> {
             }
         };
 
+        let trial = Trial::new();
+        if !is_function && body.is_some() {
+            trial.set_shortcut(possible_shortcut(&signature, return_type));
+        }
+
         Ok(Self(Gc::new(
             activation.gc(),
             MethodData {
                 txunit,
-                abc: txunit.abc(),
                 abc_method: abc_method.0,
                 abc_method_body,
+                flags: method.flags,
+                num_locals: body.map_or(0, |body| body.num_locals),
+                max_stack: body.map_or(0, |body| body.max_stack),
                 method_kind,
                 signature,
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
-                bound_methods: RefLock::new(HashMap::new()),
+                bound_methods: Default::default(),
+                trial,
+                memo: Lock::new(None),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -261,7 +308,7 @@ impl<'gc> Method<'gc> {
 
     /// Get a reference to the ABC method entry this refers to.
     pub fn method(&self) -> &AbcMethod {
-        &self.0.abc.methods[self.0.abc_method as usize]
+        &self.0.txunit.abc_ref().methods[self.0.abc_method as usize]
     }
 
     /// Get a reference to the SwfMovie this method came from.
@@ -274,10 +321,32 @@ impl<'gc> Method<'gc> {
     /// Some methods do not have bodies; this returns `None` in that case.
     pub fn body(&self) -> Option<&AbcMethodBody> {
         if let Some(abc_method_body) = self.0.abc_method_body {
-            self.0.abc.method_bodies.get(abc_method_body as usize)
+            let abc = self.0.txunit.abc_ref();
+            abc.method_bodies.get(abc_method_body as usize)
         } else {
             None
         }
+    }
+
+    /// Get the code of this method. It's empty for those without a body.
+    pub fn code(&self) -> &[u8] {
+        self.body()
+            .map(|body| self.0.txunit.data(body.code))
+            .unwrap_or_default()
+    }
+
+    pub fn has_body(self) -> bool {
+        self.0.abc_method_body.is_some()
+    }
+
+    /// The number of local registers. 0 if there's no body.
+    pub fn num_locals(self) -> usize {
+        self.0.num_locals as usize
+    }
+
+    /// The most values that can be on the operand stack.
+    pub fn max_stack(self) -> usize {
+        self.0.max_stack as usize
     }
 
     #[inline]
@@ -321,12 +390,17 @@ impl<'gc> Method<'gc> {
     }
 
     /// Resolve the classes used in this method's signature and return type.
-    #[inline(never)]
+    #[inline]
     pub fn resolve_info(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
         if self.0.resolved_info.get().is_some() {
             return Ok(());
         }
 
+        self.resolve_info_now(activation)
+    }
+
+    #[inline(never)]
+    fn resolve_info_now(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
         let param_config = resolve_param_config(activation, self.signature())?;
         let return_type = resolve_return_type(activation, self.return_type())?;
 
@@ -352,13 +426,14 @@ impl<'gc> Method<'gc> {
             return None;
         }
 
+        let txunit = &self.0.txunit;
         Some(
-            self.0
-                .abc
+            txunit
+                .abc_ref()
                 .constant_pool
                 .strings
                 .get(name_index - 1)
-                .map(|s| String::from_utf8_lossy(s))
+                .map(|s| String::from_utf8_lossy(txunit.data(*s)))
                 .unwrap_or(Cow::Borrowed("")),
         )
     }
@@ -367,20 +442,20 @@ impl<'gc> Method<'gc> {
     ///
     /// Variadic methods shove excess parameters into a final register.
     pub fn is_variadic(self) -> bool {
-        self.method()
+        self.0
             .flags
             .intersects(AbcMethodFlags::NEED_ARGUMENTS | AbcMethodFlags::NEED_REST)
     }
 
     /// Check if this method needs `arguments`.
     pub fn needs_arguments_object(self) -> bool {
-        self.method().flags.contains(AbcMethodFlags::NEED_ARGUMENTS)
+        self.0.flags.contains(AbcMethodFlags::NEED_ARGUMENTS)
     }
 
     /// Check if this method sets the default XML namespace (uses dxns/dxnslate opcodes).
     /// Methods with this flag are allowed to use the dxns and dxnslate opcodes.
     pub fn sets_dxns(self) -> bool {
-        self.method().flags.contains(AbcMethodFlags::SET_DXNS)
+        self.0.flags.contains(AbcMethodFlags::SET_DXNS)
     }
 
     pub fn method_kind(&self) -> &MethodKind<'gc> {
@@ -464,11 +539,32 @@ impl<'gc> Method<'gc> {
         }
     }
 
-    pub fn bound_methods(
-        &self,
-        mc: &Mutation<'gc>,
-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
+    pub fn bound_methods(&self, mc: &Mutation<'gc>) -> RefMut<'_, BoundMethods<'gc>> {
+        let bound_methods = unlock!(Gc::write(mc, self.0), MethodData, bound_methods);
+        RefMut::map(bound_methods.borrow_mut(), |methods| {
+            &mut **methods.get_or_insert_default()
+        })
+    }
+
+    pub fn as_ptr(self) -> *const () {
+        Gc::as_ptr(self.0) as *const ()
+    }
+
+    #[inline(always)]
+    pub fn trial(&self) -> &Trial {
+        &self.0.trial
+    }
+
+    pub fn memo(self) -> Option<Gc<'gc, Memo<'gc>>> {
+        self.0.memo.get()
+    }
+
+    pub fn memo_or_init(self, mc: &Mutation<'gc>) -> Gc<'gc, Memo<'gc>> {
+        self.memo().unwrap_or_else(|| {
+            let memo = Gc::new(mc, Memo::new());
+            unlock!(Gc::write(mc, self.0), MethodData, memo).set(Some(memo));
+            memo
+        })
     }
 
     pub fn is_function(self) -> bool {

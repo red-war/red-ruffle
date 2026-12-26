@@ -1,0 +1,27 @@
+num_ticks = 5
+
+[image_comparisons.right_end]
+tolerance = 0
+trigger = 1
+
+[image_comparisons.both_ends]
+tolerance = 0
+trigger = 2
+
+[image_comparisons.dialog]
+tolerance = 0
+trigger = 3
+
+[image_comparisons.without_background]
+tolerance = 0
+trigger = 4
+
+[player_options]
+side_width = 60
+with_renderer = { optional = false, quality = "low" }
+
+[[compilers]]
+type = "Asc"
+class = "Test"
+scripts = ["Test.as"]
+swf_version = 15

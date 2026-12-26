@@ -1,4 +1,5 @@
 use crate::avm2::object::BitmapDataObject;
+use crate::bitmap::pixels::Pixels;
 use crate::context::RenderContext;
 use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
 use bitflags::bitflags;
@@ -9,9 +10,11 @@ use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
 };
 use ruffle_wstr::WStr;
-use std::cell::Ref;
+use std::borrow::Cow;
+use std::cell::{Cell, Ref};
 use std::fmt::Debug;
 use std::ops::Range;
+use std::rc::Rc;
 use swf::{Rectangle, Twips};
 use tracing::instrument;
 
@@ -45,7 +48,18 @@ impl LehmerRng {
 /// unmultiplied values. Make sure to convert the color to the correct form beforehand.
 // TODO: Maybe split the type into `PremultipliedColor(u32)` and
 //   `UnmultipliedColor(u32)`?
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::NoUninit)]
+#[derive(
+    Debug,
+    Default,
+    Copy,
+    Clone,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    bytemuck::AnyBitPattern,
+    bytemuck::NoUninit,
+)]
 #[repr(C, align(4))]
 pub struct Color {
     // Note: even though AS2/AS3 represent colors as (little-endian) BGRA `u32`s, this is stored
@@ -172,7 +186,12 @@ impl Color {
         Self::rgba(r, g, b, a)
     }
 
-    fn slice_as_rgba(slice: &[Self]) -> &[u8] {
+    pub fn slice_as_rgba(slice: &[Self]) -> &[u8] {
+        bytemuck::cast_slice(slice)
+    }
+
+    /// Has to start where a color can be in memory, and end with a complete one.
+    pub fn slice_from_rgba(slice: &[u8]) -> &[Self] {
         bytemuck::cast_slice(slice)
     }
 }
@@ -221,6 +240,15 @@ bitflags! {
     }
 }
 
+thread_local! {
+    static NEW_TEXTURES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many bytes the textures have that were made for bitmaps since the last time that this was called.
+pub fn take_new_textures() -> usize {
+    NEW_TEXTURES.take()
+}
+
 #[derive(Copy, Clone, Collect, Debug)]
 #[collect(no_drop)]
 pub struct BitmapData<'gc>(BitmapRawDataWrapper<'gc>);
@@ -247,6 +275,19 @@ impl<'gc> BitmapData<'gc> {
         pixels: Vec<Color>,
     ) -> Self {
         let data = BitmapRawData::new_with_pixels(width, height, transparency, pixels);
+        let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+
+        Self(data)
+    }
+
+    /// Keeps in mind where the picture is from. That's of no interest to the movie itself.
+    pub fn with_origin(self, mc: &Mutation<'gc>, origin: &str) -> Self {
+        self.0.set_origin(mc, Some(origin.into()));
+        self
+    }
+
+    pub fn from_picture(mc: &Mutation<'gc>, pixels: Pixels, transparency: bool) -> Self {
+        let data = BitmapRawData::from_picture(pixels, transparency);
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
 
         Self(data)
@@ -293,12 +334,34 @@ impl<'gc> BitmapData<'gc> {
         self.0.read_area(read_area, renderer)
     }
 
+    pub fn share_area(
+        &self,
+        mc: &Mutation<'gc>,
+        area: PixelRegion,
+        renderer: &mut dyn RenderBackend,
+    ) -> Option<Pixels> {
+        self.0.share_area(mc, area, renderer)
+    }
+
     pub fn height(&self) -> u32 {
         self.0.height()
     }
 
     pub fn width(&self) -> u32 {
         self.0.width()
+    }
+
+    /// The part that can have more than the color that the bitmap was made with, if there's any.
+    pub fn picture_region(&self) -> Option<PixelRegion> {
+        self.0.picture_region()
+    }
+
+    pub fn origin(&self) -> Option<Rc<str>> {
+        self.0.origin()
+    }
+
+    pub fn add_origin(&self, mc: &Mutation<'gc>, source: BitmapData<'gc>) {
+        self.0.add_origin(mc, &source.0);
     }
 
     pub fn object2(&self) -> Option<BitmapDataObject<'gc>> {
@@ -366,9 +429,8 @@ impl<'gc> BitmapData<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct BitmapRawData<'gc> {
-    /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
     #[collect(require_static)]
-    pixels: Vec<Color>,
+    pixels: Pixels,
 
     width: u32,
     height: u32,
@@ -398,12 +460,36 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     dirty_state: DirtyState,
 
+    /// See `BitmapData::picture_region`.
+    #[collect(require_static)]
+    picture_region: Option<PixelRegion>,
+
+    /// See `BitmapRawDataWrapper::origin`.
+    #[collect(require_static)]
+    origin: Option<Rc<str>>,
+
+    /// How many times this was rendered since the last change of its pixels, up to
+    /// `RENDERS_UNTIL_STORED`.
+    unchanged_renders: u8,
+
+    /// The number of the last frame that this was rendered for, if the library knows that this has a
+    /// texture.
+    last_frame: Option<u32>,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
     #[cfg(feature = "egui")]
     pub egui_texture: std::cell::RefCell<Option<egui::TextureHandle>>,
 }
+
+/// When a bitmap has been the same for so many frames, the memory for its pixels is better used for
+/// something else. What's on the screen comes from its texture.
+const RENDERS_UNTIL_STORED: u8 = 100;
+
+/// With at least this many pixels, that happens as soon as the bitmap has a texture. Movies rarely
+/// change such large bitmaps afterwards.
+const LARGE_BITMAP: u64 = 1 << 18;
 
 #[derive(Clone, Debug)]
 pub enum DirtyState {
@@ -419,15 +505,18 @@ pub enum DirtyState {
 
 mod wrapper {
     use crate::avm2::object::BitmapDataObject;
+    use crate::bitmap::pixels::Pixels;
     use crate::context::RenderContext;
     use crate::display_object::DisplayObjectWeak;
     use gc_arena::barrier::Write;
-    use gc_arena::lock::GcRefLock;
-    use gc_arena::{Collect, Gc, Mutation};
+    use gc_arena::lock::{GcRefLock, RefLock};
+    use gc_arena::{Collect, Gc, GcWeak, Mutation};
     use ruffle_render::backend::RenderBackend;
     use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
+    use std::rc::Rc;
+    use std::sync::Arc;
 
     use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
 
@@ -463,6 +552,35 @@ mod wrapper {
     #[collect(no_drop)]
     pub struct BitmapRawDataWrapper<'gc>(GcRefLock<'gc, BitmapRawData<'gc>>);
 
+    #[derive(Copy, Clone, Collect, Debug)]
+    #[collect(no_drop)]
+    pub struct BitmapRawDataWeak<'gc>(GcWeak<'gc, RefLock<BitmapRawData<'gc>>>);
+
+    impl<'gc> BitmapRawDataWeak<'gc> {
+        /// Lets go of the texture if the last frame with it came before the given one. It's made again
+        /// when it's needed. Returns whether there still is a texture.
+        pub fn release_texture(self, first_frame: u32, mc: &Mutation<'gc>) -> bool {
+            let Some(data) = self.0.upgrade(mc) else {
+                return false;
+            };
+            let mut data = data.borrow_mut(mc);
+            let Some(handle) = &data.bitmap_handle else {
+                data.last_frame = None;
+                return false;
+            };
+            let is_old = data.last_frame.is_none_or(|frame| frame < first_frame);
+            // Something else can have the texture too, such as the last frame or the fill of a shape
+            let is_needed =
+                Arc::strong_count(&handle.0) > 1 || !matches!(data.dirty_state, DirtyState::Clean);
+            if !is_old || is_needed {
+                return true;
+            }
+            data.bitmap_handle = None;
+            data.last_frame = None;
+            false
+        }
+    }
+
     impl<'gc> BitmapRawDataWrapper<'gc> {
         pub fn new(data: GcRefLock<'gc, BitmapRawData<'gc>>) -> Self {
             BitmapRawDataWrapper(data)
@@ -476,7 +594,11 @@ mod wrapper {
             BitmapRawDataWrapper(Gc::new(
                 mc,
                 BitmapRawData {
-                    pixels: Vec::new(),
+                    pixels: Pixels::from_vec(0, 0, Vec::new()),
+                    picture_region: None,
+                    origin: None,
+                    unchanged_renders: 0,
+                    last_frame: None,
                     width: 0,
                     height: 0,
                     transparency: false,
@@ -500,6 +622,10 @@ mod wrapper {
             let data = self.sync(renderer).borrow();
             BitmapRawData {
                 pixels: data.pixels.clone(),
+                picture_region: data.picture_region,
+                origin: data.origin.clone(),
+                unchanged_renders: 0,
+                last_frame: None,
                 width: data.width,
                 height: data.height,
                 transparency: data.transparency,
@@ -600,6 +726,18 @@ mod wrapper {
             self.0.borrow()
         }
 
+        /// Returns the pixels in the provided region without copying them, unless that isn't
+        /// worth it.
+        pub fn share_area(
+            &self,
+            mc: &Mutation<'gc>,
+            area: PixelRegion,
+            renderer: &mut dyn RenderBackend,
+        ) -> Option<Pixels> {
+            drop(self.read_area(area, renderer));
+            self.0.borrow_mut(mc).pixels.share(area)
+        }
+
         // These methods do not require a sync to complete, as they do not depend on the
         // CPU-side pixels. They are implemented directly on `BitmapRawDataWrapper`, allowing
         // callers to avoid calling sync()
@@ -610,6 +748,28 @@ mod wrapper {
 
         pub fn width(&self) -> u32 {
             self.0.borrow().width
+        }
+
+        pub fn picture_region(&self) -> Option<PixelRegion> {
+            self.0.borrow().picture_region
+        }
+
+        /// The address of the file that this is from, or at least the first part of it.
+        pub fn origin(&self) -> Option<Rc<str>> {
+            self.0.borrow().origin.clone()
+        }
+
+        pub fn set_origin(&self, mc: &Mutation<'gc>, origin: Option<Rc<str>>) {
+            self.0.borrow_mut(mc).origin = origin;
+        }
+
+        /// To be called when something from another bitmap becomes a part of this one.
+        pub fn add_origin(&self, mc: &Mutation<'gc>, source: &BitmapRawDataWrapper<'gc>) {
+            if self.0.borrow().origin.is_none()
+                && let Some(origin) = source.origin()
+            {
+                self.set_origin(mc, Some(origin));
+            }
         }
 
         pub fn object2(&self) -> Option<BitmapDataObject<'gc>> {
@@ -671,6 +831,11 @@ mod wrapper {
             // (rendering is done on the GPU, so the CPU pixels don't need to be up-to-date).
             inner_bitmap_data.update_dirty_texture(context.renderer);
             let handle = inner_bitmap_data.bitmap_handle(context.renderer);
+            inner_bitmap_data.count_render();
+            let frame = context.library.frame();
+            if inner_bitmap_data.last_frame.replace(frame).is_none() {
+                context.library.add_bitmap_with_texture(self.downgrade());
+            }
 
             context.commands.render_bitmap(
                 handle,
@@ -679,6 +844,10 @@ mod wrapper {
                 pixel_snapping,
                 inner_bitmap_data.full_region(),
             );
+        }
+
+        pub fn downgrade(&self) -> BitmapRawDataWeak<'gc> {
+            BitmapRawDataWeak(Gc::downgrade(self.0))
         }
 
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
@@ -714,7 +883,7 @@ mod wrapper {
     }
 }
 
-pub use wrapper::BitmapRawDataWrapper;
+pub use wrapper::{BitmapRawDataWeak, BitmapRawDataWrapper};
 
 impl std::fmt::Debug for BitmapRawData<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -732,10 +901,15 @@ impl std::fmt::Debug for BitmapRawData<'_> {
 impl<'gc> BitmapRawData<'gc> {
     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
         Self {
-            pixels: vec![
-                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
-                width as usize * height as usize
-            ],
+            pixels: Pixels::new(
+                width,
+                height,
+                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency),
+            ),
+            picture_region: None,
+            origin: None,
+            unchanged_renders: 0,
+            last_frame: None,
             width,
             height,
             transparency,
@@ -755,10 +929,18 @@ impl<'gc> BitmapRawData<'gc> {
         transparency: bool,
         pixels: Vec<Color>,
     ) -> Self {
+        Self::from_picture(Pixels::from_vec(width, height, pixels), transparency)
+    }
+
+    pub fn from_picture(pixels: Pixels, transparency: bool) -> Self {
         Self {
+            width: pixels.width(),
+            height: pixels.height(),
+            picture_region: Some(PixelRegion::for_whole_size(pixels.width(), pixels.height())),
+            origin: None,
             pixels,
-            width,
-            height,
+            unchanged_renders: 0,
+            last_frame: None,
             transparency,
             bitmap_handle: None,
             avm2_object: None,
@@ -777,7 +959,7 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn dispose(&mut self) {
         self.width = 0;
         self.height = 0;
-        self.pixels = Vec::new(); // free the CPU pixel buffer
+        self.pixels = Pixels::from_vec(0, 0, Vec::new()); // free the CPU pixel buffer
         self.bitmap_handle = None;
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
@@ -799,6 +981,12 @@ impl<'gc> BitmapRawData<'gc> {
             self.pixels_rgba(),
         );
         let bitmap_handle = renderer.register_bitmap(bitmap);
+        let size = 4 * self.width as usize * self.height as usize;
+        NEW_TEXTURES.with(|total| total.set(total.get() + size));
+        if u64::from(self.width) * u64::from(self.height) >= LARGE_BITMAP {
+            self.pixels.move_to_file();
+        }
+        self.pixels.release();
         if let Ok(ref handle) = bitmap_handle {
             self.dirty_state = DirtyState::Clean;
             self.bitmap_handle = Some(handle.clone());
@@ -826,6 +1014,7 @@ impl<'gc> BitmapRawData<'gc> {
         region: PixelRegion,
     ) {
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
+        self.add_to_picture(region);
         self.inform_display_objects(gc_context);
     }
 
@@ -836,6 +1025,8 @@ impl<'gc> BitmapRawData<'gc> {
         #[cfg(feature = "egui")]
         self.egui_texture.borrow_mut().take();
 
+        self.unchanged_renders = 0;
+        self.add_to_picture(region);
         let inform_changes = match &mut self.dirty_state {
             DirtyState::CpuModified(old_region) => {
                 old_region.union(region);
@@ -854,12 +1045,16 @@ impl<'gc> BitmapRawData<'gc> {
         }
     }
 
-    pub fn pixels(&self) -> &[Color] {
-        &self.pixels
+    fn add_to_picture(&mut self, region: PixelRegion) {
+        self.picture_region.get_or_insert(region).union(region);
     }
 
-    pub fn pixels_rgba(&self) -> &[u8] {
-        Color::slice_as_rgba(&self.pixels)
+    pub fn pixels(&self) -> Cow<'_, [Color]> {
+        self.pixels.as_slice()
+    }
+
+    pub fn pixels_rgba(&self) -> Cow<'_, [u8]> {
+        self.pixels.as_rgba()
     }
 
     pub fn width(&self) -> u32 {
@@ -879,14 +1074,15 @@ impl<'gc> BitmapRawData<'gc> {
 
     #[inline]
     pub fn set_pixel32_raw(&mut self, x: u32, y: u32, color: Color) {
-        self.pixels[(x + y * self.width) as usize] = color;
+        let index = (x + y * self.width) as usize;
+        self.pixels.make_mut()[index] = color;
     }
 
     #[inline]
     pub fn set_pixel32_row_raw(&mut self, x1: u32, x2: u32, y: u32, color: Color) {
         let p1 = (x1 + y * self.width) as usize;
         let p2 = (x2 + y * self.width) as usize;
-        let slice = &mut self.pixels[p1..p2];
+        let slice = &mut self.pixels.make_mut()[p1..p2];
         slice.fill(color);
     }
 
@@ -897,15 +1093,31 @@ impl<'gc> BitmapRawData<'gc> {
 
     #[inline]
     pub fn get_pixel32_raw(&self, x: u32, y: u32) -> Color {
-        self.pixels[(x + y * self.width()) as usize]
+        self.pixels.get(x, y)
     }
 
-    pub fn raw_pixels_mut(&mut self) -> &mut Vec<Color> {
-        &mut self.pixels
+    pub fn raw_pixels_mut(&mut self) -> &mut [Color] {
+        self.pixels.make_mut()
     }
 
-    pub fn raw_pixels(&self) -> &[Color] {
-        &self.pixels
+    /// Returns some of the pixels in a row.
+    pub fn raw_row(&self, y: u32, x: Range<u32>) -> Cow<'_, [Color]> {
+        self.pixels.row(y, x)
+    }
+
+    /// Lets go of the memory for the pixels, if they can be loaded again.
+    pub fn release_pixels(&self) {
+        self.pixels.release();
+    }
+
+    /// Whether all pixels are known to have the same color.
+    pub fn is_plain(&self) -> bool {
+        self.pixels.is_plain()
+    }
+
+    /// Replaces all pixels. There have to be as many as before.
+    pub fn set_pixels(&mut self, pixels: Pixels) {
+        self.pixels = pixels;
     }
 
     // Updates the data stored with our `BitmapHandle` if this `BitmapRawData`
@@ -926,9 +1138,19 @@ impl<'gc> BitmapRawData<'gc> {
                 ) {
                     tracing::error!("Failed to update dirty bitmap {:?}: {:?}", handle, e);
                 }
+                self.pixels.release();
                 self.dirty_state = DirtyState::Clean
             }
             DirtyState::Clean | DirtyState::GpuModified(_, _) => {}
+        }
+    }
+
+    fn count_render(&mut self) {
+        if self.unchanged_renders < RENDERS_UNTIL_STORED {
+            self.unchanged_renders += 1;
+            if self.unchanged_renders == RENDERS_UNTIL_STORED {
+                self.pixels.move_to_file();
+            }
         }
     }
 
@@ -975,28 +1197,21 @@ fn copy_pixels_to_bitmapdata(
     buffer_width: u32,
     area: PixelRegion,
 ) {
-    let buffer_width_pixels = buffer_width / 4;
+    let transparency = write.transparency();
+    let bitmap_width = write.width() as usize;
+    let width = area.width() as usize;
+    let pixels = write.raw_pixels_mut();
 
-    for y in area.y_min..area.y_max {
-        for x in area.x_min..area.x_max {
-            // note: this order of conversions helps llvm realize the index is 4-byte-aligned
-            let ind = (((x - area.x_min) + (y - area.y_min) * buffer_width_pixels) as usize) * 4;
+    for y in 0..area.height() as usize {
+        let src_row = &buffer[y * buffer_width as usize..][..4 * width];
+        let dest_start = area.x_min as usize + (area.y_min as usize + y) * bitmap_width;
+        let dest_row = &mut pixels[dest_start..dest_start + width];
 
-            // TODO(mid): optimize this A LOT
-            let r = buffer[ind];
-            let g = buffer[ind + 1usize];
-            let b = buffer[ind + 2usize];
-            let a = if write.transparency() {
-                buffer[ind + 3usize]
-            } else {
-                255
-            };
-
-            let nc = Color::rgba(r, g, b, a);
-
-            // Ignore the original color entirely - the blending (including alpha)
-            // was done by the renderer when it wrote over the previous texture contents.
-            write.set_pixel32_raw(x, y, nc);
+        // Ignore the original color entirely - the blending (including alpha)
+        // was done by the renderer when it wrote over the previous texture contents.
+        for (dest, src) in dest_row.iter_mut().zip(src_row.chunks_exact(4)) {
+            let alpha = if transparency { src[3] } else { 255 };
+            *dest = Color::rgba(src[0], src[1], src[2], alpha);
         }
     }
 }

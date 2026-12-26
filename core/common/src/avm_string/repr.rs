@@ -29,6 +29,9 @@ pub struct AvmStringRepr<'gc> {
     // len <= chars_used <= capacity.
     chars_used: Cell<u32>,
 
+    // See `AvmString::cached_hash`. 0 if it hasn't been calculated yet.
+    hash: Cell<u32>,
+
     // If Some, the string is Dependent. The owner is assumed to be non-dynamic.
     owner: Option<Gc<'gc, Self>>,
 }
@@ -42,6 +45,7 @@ impl<'gc> AvmStringRepr<'gc> {
             meta,
             capacity,
             chars_used: Cell::new(meta.len32()),
+            hash: Cell::new(0),
             owner: None,
         }
     }
@@ -71,8 +75,18 @@ impl<'gc> AvmStringRepr<'gc> {
             // SAFETY: `&WStr` references always have valid metadata
             meta: unsafe { wptr::WStrMetadata::of(wstr) },
             chars_used: Cell::new(0),
+            hash: Cell::new(0),
             capacity: Cell::new(wptr::WStrMetadata::new32(0, interned)),
         }
+    }
+
+    pub fn cached_hash(&self, calculate: impl FnOnce(&WStr) -> u32) -> u32 {
+        let mut hash = self.hash.get();
+        if hash == 0 {
+            hash = calculate(self.as_wstr()).max(1);
+            self.hash.set(hash);
+        }
+        hash
     }
 
     pub fn try_append_inline(left: Gc<'gc, Self>, right: &WStr) -> Option<Self> {

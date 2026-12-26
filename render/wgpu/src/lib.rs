@@ -6,6 +6,7 @@ use crate::bitmaps::BitmapSamplers;
 use crate::buffer_pool::{BufferPool, PoolEntry};
 use crate::mesh::BitmapBinds;
 use crate::pipelines::Pipelines;
+use crate::recycler::TextureRecycler;
 use crate::target::{RenderTarget, SwapChainTarget};
 use crate::utils::{BufferDimensions, capture_image, format_list, get_backend_names};
 use bytemuck::{Pod, Zeroable};
@@ -15,8 +16,7 @@ use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, PixelRegion, SyncHan
 use ruffle_render::shape_utils::GradientType;
 use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex};
 use std::any::Any;
-use std::cell::{Cell, OnceCell};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use swf::GradientSpread;
 pub use wgpu;
 pub use wgpu_profiler;
@@ -29,6 +29,7 @@ pub mod utils;
 mod bitmaps;
 mod context3d;
 mod globals;
+pub mod pipeline_cache;
 mod pipelines;
 mod pixel_bender;
 pub mod target;
@@ -43,8 +44,11 @@ pub mod descriptors;
 mod filters;
 mod layouts;
 mod mesh;
+mod recycler;
 mod shaders;
 mod surface;
+#[cfg(not(target_family = "wasm"))]
+pub mod threaded;
 
 impl BitmapHandleImpl for Texture {}
 
@@ -235,21 +239,13 @@ impl QueueSyncHandle {
                 );
                 let index = frame.submit_direct(&descriptors);
 
-                let image = capture_image(
+                capture_image(
                     &descriptors.device,
                     &buffer,
                     &buffer_dimensions,
                     Some(index),
                     with_rgba,
-                );
-
-                // After we've read pixels from a texture enough times, we'll store this buffer so that
-                // future reads will be faster (it'll copy as part of the draw process instead)
-                texture
-                    .copy_count
-                    .set(texture.copy_count.get().saturating_add(1));
-
-                image
+                )
             }
         }
     }
@@ -259,14 +255,44 @@ impl QueueSyncHandle {
 pub struct Texture {
     pub(crate) texture: wgpu::Texture,
     view: wgpu::TextureView,
-    repeating_linear: OnceCell<BitmapBinds>,
-    repeating_nearest: OnceCell<BitmapBinds>,
-    clamped_linear: OnceCell<BitmapBinds>,
-    clamped_nearest: OnceCell<BitmapBinds>,
-    copy_count: Cell<u8>,
+    repeating_linear: OnceLock<BitmapBinds>,
+    repeating_nearest: OnceLock<BitmapBinds>,
+    clamped_linear: OnceLock<BitmapBinds>,
+    clamped_nearest: OnceLock<BitmapBinds>,
+
+    /// Gets the texture when it isn't needed any more.
+    pub(crate) recycler: Weak<TextureRecycler>,
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        if let Some(recycler) = self.recycler.upgrade() {
+            recycler.put(Self {
+                texture: self.texture.clone(),
+                view: self.view.clone(),
+                repeating_linear: std::mem::take(&mut self.repeating_linear),
+                repeating_nearest: std::mem::take(&mut self.repeating_nearest),
+                clamped_linear: std::mem::take(&mut self.clamped_linear),
+                clamped_nearest: std::mem::take(&mut self.clamped_nearest),
+                recycler: Weak::new(),
+            });
+        }
+    }
 }
 
 impl Texture {
+    pub(crate) fn new(texture: wgpu::Texture) -> Self {
+        Self {
+            view: texture.create_view(&Default::default()),
+            texture,
+            repeating_linear: Default::default(),
+            repeating_nearest: Default::default(),
+            clamped_linear: Default::default(),
+            clamped_nearest: Default::default(),
+            recycler: Weak::new(),
+        }
+    }
+
     pub fn bind_group(
         &self,
         repeating: bool,

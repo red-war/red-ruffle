@@ -3,10 +3,15 @@ use crate::pipelines::Pipelines;
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets};
 use crate::surface::mask::MaskState;
 use crate::surface::target::PoolOrArcTexture;
+use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
+use std::ops::Range;
 
 pub enum Chunk {
     Draw {
+        /// The parts of the surface that the blends in this chunk need a copy of. None of them
+        /// changes between the start of the chunk and the blend.
+        blend_regions: Vec<PixelRegion>,
         chunk: Vec<DrawCommand>,
         needs_stencil: bool,
         chunk_buffer_builder: ChunkBufferBuilder,
@@ -15,6 +20,7 @@ pub enum Chunk {
         texture: PoolOrArcTexture,
         blend_mode: ChunkBlendMode,
         needs_stencil: bool,
+        scissor: Option<PixelRegion>,
     },
 }
 
@@ -41,6 +47,12 @@ pub enum DrawCommand {
         binds: wgpu::BindGroup,
         draw_offsets: DrawOffsets,
     },
+    Blend {
+        _texture: PoolOrArcTexture,
+        binds: wgpu::BindGroup,
+        blend_mode: ComplexBlend,
+        draw_offsets: DrawOffsets,
+    },
     DrawColor {
         draw_offsets: DrawOffsets,
     },
@@ -52,6 +64,9 @@ pub enum DrawCommand {
         draw_offsets: DrawOffsets,
     },
     SetMask(MaskState),
+
+    /// Limits the following draws to a part of the surface.
+    SetScissor(PixelRegion),
 }
 
 impl DrawCommand {
@@ -61,7 +76,9 @@ impl DrawCommand {
             DrawCommand::DrawColor { .. } => "draw color",
             DrawCommand::DrawLine { .. } => "draw line",
             DrawCommand::SetMask(_) => "set mask state",
+            DrawCommand::SetScissor(_) => "set scissor",
             DrawCommand::RenderAlphaMask { .. } => "render alpha mask",
+            DrawCommand::Blend { .. } => "blend",
             DrawCommand::RenderGradient { .. } => "draw gradient",
         }
     }
@@ -139,9 +156,17 @@ impl DrawCommand {
                 *self_mask = *new_mask;
                 true
             }
+            (DrawCommand::SetScissor(self_region), DrawCommand::SetScissor(new_region)) => {
+                *self_region = *new_region;
+                true
+            }
             _ => false,
         }
     }
+}
+
+pub fn set_scissor(render_pass: &mut wgpu::RenderPass<'_>, region: &PixelRegion) {
+    render_pass.set_scissor_rect(region.x_min, region.y_min, region.width(), region.height());
 }
 
 pub struct CommandRenderer<'encoder> {
@@ -151,6 +176,9 @@ pub struct CommandRenderer<'encoder> {
     chunk_buffers: &'encoder ChunkBuffers,
     current_pipeline: Option<&'encoder wgpu::RenderPipeline>,
     current_index_buffer: Option<&'encoder wgpu::Buffer>,
+    current_vertices: Option<(&'encoder wgpu::Buffer, Range<wgpu::BufferAddress>)>,
+    current_stencil_reference: Option<u32>,
+    current_bind_group: Option<&'encoder wgpu::BindGroup>,
 }
 
 impl<'encoder> CommandRenderer<'encoder> {
@@ -167,6 +195,9 @@ impl<'encoder> CommandRenderer<'encoder> {
             chunk_buffers,
             current_pipeline: None,
             current_index_buffer: None,
+            current_vertices: None,
+            current_stencil_reference: None,
+            current_bind_group: None,
         }
     }
 
@@ -175,8 +206,12 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass: &mut wgpu::RenderPass<'encoder>,
         command: &'encoder DrawCommand,
     ) {
-        if self.needs_stencil {
-            self.mask_state.apply_stencil_reference(render_pass);
+        if self.needs_stencil
+            && let Some(reference) = self.mask_state.stencil_reference()
+            && self.current_stencil_reference != Some(reference)
+        {
+            render_pass.set_stencil_reference(reference);
+            self.current_stencil_reference = Some(reference);
         }
 
         match command {
@@ -196,12 +231,19 @@ impl<'encoder> CommandRenderer<'encoder> {
             DrawCommand::DrawColor { draw_offsets } => self.draw_color(render_pass, draw_offsets),
             DrawCommand::DrawLine { draw_offsets } => self.draw_lines(render_pass, draw_offsets),
             DrawCommand::SetMask(mask_state) => self.set_mask_state(*mask_state),
+            DrawCommand::SetScissor(region) => set_scissor(render_pass, region),
             DrawCommand::RenderAlphaMask {
                 maskee,
                 mask,
                 binds,
                 draw_offsets,
             } => self.render_alpha_mask(render_pass, maskee, mask, binds, draw_offsets),
+            DrawCommand::Blend {
+                _texture,
+                binds,
+                blend_mode,
+                draw_offsets,
+            } => self.render_blend(render_pass, *blend_mode, binds, draw_offsets),
             DrawCommand::RenderGradient {
                 bind_group,
                 draw_offsets,
@@ -220,19 +262,31 @@ impl<'encoder> CommandRenderer<'encoder> {
         }
     }
 
+    fn set_bind_group(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        bind_group: &'encoder wgpu::BindGroup,
+    ) {
+        if self.current_bind_group != Some(bind_group) {
+            render_pass.set_bind_group(2, bind_group, &[]);
+            self.current_bind_group = Some(bind_group);
+        }
+    }
+
     pub fn draw(
         &mut self,
         render_pass: &mut wgpu::RenderPass<'encoder>,
         draw_offsets: &'encoder DrawOffsets,
     ) {
-        render_pass.set_vertex_buffer(
-            0,
-            draw_offsets
-                .vertex_buffer
-                .as_ref()
-                .unwrap_or(&self.chunk_buffers.vertex_buffer)
-                .slice(draw_offsets.vertices.clone()),
-        );
+        let vertex_buffer = draw_offsets
+            .vertex_buffer
+            .as_ref()
+            .unwrap_or(&self.chunk_buffers.vertex_buffer);
+        let vertices = Some((vertex_buffer, draw_offsets.vertices.clone()));
+        if self.current_vertices != vertices {
+            render_pass.set_vertex_buffer(0, vertex_buffer.slice(draw_offsets.vertices.clone()));
+            self.current_vertices = vertices;
+        }
 
         if self.current_index_buffer != Some(&draw_offsets.index_buffer) {
             render_pass.set_index_buffer(
@@ -278,7 +332,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             }
         }
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }
@@ -298,7 +352,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             },
         );
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }
@@ -320,7 +374,28 @@ impl<'encoder> CommandRenderer<'encoder> {
             },
         );
 
-        render_pass.set_bind_group(2, bind_group, &[]);
+        self.set_bind_group(render_pass, bind_group);
+
+        self.draw(render_pass, draw_offsets);
+    }
+
+    pub fn render_blend(
+        &mut self,
+        render_pass: &mut wgpu::RenderPass<'encoder>,
+        blend_mode: ComplexBlend,
+        bind_group: &'encoder wgpu::BindGroup,
+        draw_offsets: &'encoder DrawOffsets,
+    ) {
+        self.set_pipeline(
+            render_pass,
+            if self.needs_stencil {
+                self.pipelines.complex_blends[blend_mode].pipeline_for(self.mask_state.mode)
+            } else {
+                self.pipelines.complex_blends[blend_mode].stencilless_pipeline()
+            },
+        );
+
+        self.set_bind_group(render_pass, bind_group);
 
         self.draw(render_pass, draw_offsets);
     }

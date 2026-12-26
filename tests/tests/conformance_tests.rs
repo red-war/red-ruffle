@@ -20,6 +20,10 @@ use std::thread::sleep;
 
 mod environment;
 mod external_interface;
+mod fit_windows;
+mod inspect;
+mod let_go;
+mod scene_zoom;
 
 const TEST_TOML_NAME: &str = "test.toml";
 
@@ -93,6 +97,24 @@ fn main() {
     let env_clone = env.clone();
     runner.with_additional_test(Trial::test("external_interface_avm2", move || {
         external_interface_avm2(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("fit_windows", move || {
+        fit_windows::fit_windows(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("inspect", move || {
+        inspect::inspect(&*env_clone)
+    }));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("let_go", move || let_go::let_go(&*env_clone)));
+
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("scene_zoom", move || {
+        scene_zoom::scene_zoom(&*env_clone)
     }));
 
     let conclusion = runner.run();

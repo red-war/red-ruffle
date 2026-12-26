@@ -7,6 +7,7 @@ use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
+use crate::sides;
 use crate::tag_utils::SwfMovie;
 use crate::tessellation_cache::TessellationCache;
 use crate::vminterface::Instantiator;
@@ -117,6 +118,14 @@ impl<'gc> Graphic<'gc> {
 
     pub fn set_avm2_class(self, mc: &Mutation<'gc>, class: Avm2ClassObject<'gc>) {
         unlock!(Gc::write(mc, self.0), GraphicData, class).set(Some(class));
+    }
+
+    /// Whether this only shows a rectangle with a single color.
+    pub fn is_plain_rectangle(self) -> bool {
+        match self.0.drawing.get() {
+            Some(drawing) => drawing.borrow().is_plain_rectangle(),
+            None => sides::is_plain_rectangle(&self.0.shared.get().shape),
+        }
     }
 
     fn set_shared(self, mc: &Mutation<'gc>, shared: Gc<'gc, GraphicShared<'gc>>) {
@@ -233,15 +242,11 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
         } else {
             tracing::warn!("PlaceObject: expected Graphic at character ID {}", id);
         }
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        if !context.is_offscreen
-            && !self
-                .world_bounds(BoundsMode::Engine)
-                .intersects(&context.stage.view_bounds())
-        {
+        if !self.is_in_view(context) {
             // Off-screen; culled
             return;
         }

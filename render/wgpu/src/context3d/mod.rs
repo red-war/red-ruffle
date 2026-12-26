@@ -6,7 +6,7 @@ use ruffle_render::backend::{
 use ruffle_render::bitmap::BitmapHandle;
 use ruffle_render::error::Error;
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use swf::{Rectangle, Twips};
 
 use wgpu::util::StagingBelt;
@@ -110,15 +110,7 @@ impl WgpuContext3D {
                 usage: wgpu::TextureUsages::COPY_SRC,
             });
 
-            BitmapHandle(Arc::new(Texture {
-                repeating_linear: Default::default(),
-                repeating_nearest: Default::default(),
-                clamped_linear: Default::default(),
-                clamped_nearest: Default::default(),
-                view: dummy_texture.create_view(&Default::default()),
-                texture: dummy_texture,
-                copy_count: Cell::new(0),
-            }))
+            BitmapHandle(Arc::new(Texture::new(dummy_texture)))
         };
 
         let back_buffer_raw_texture_handle = make_dummy_handle();
@@ -663,7 +655,7 @@ impl Context3D for WgpuContext3D {
                         repeating_nearest: Default::default(),
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
-                        copy_count: Cell::new(0),
+                        recycler: Default::default(),
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
                         view: self.front_buffer_resolve_texture_view.clone().unwrap(),
@@ -672,7 +664,7 @@ impl Context3D for WgpuContext3D {
                         repeating_nearest: Default::default(),
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
-                        copy_count: Cell::new(0),
+                        recycler: Default::default(),
                     }));
                 } else {
                     // In non-multisample mode, we don't have a separate resolve buffer,
@@ -685,7 +677,7 @@ impl Context3D for WgpuContext3D {
                         repeating_nearest: Default::default(),
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
-                        copy_count: Cell::new(0),
+                        recycler: Default::default(),
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
                         view: self.front_buffer_texture_view.clone().unwrap(),
@@ -694,7 +686,7 @@ impl Context3D for WgpuContext3D {
                         repeating_nearest: Default::default(),
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
-                        copy_count: Cell::new(0),
+                        recycler: Default::default(),
                     }));
                     self.current_texture_resolve_view = None;
                 }

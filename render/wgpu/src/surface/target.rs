@@ -3,6 +3,7 @@ use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::globals::Globals;
 use crate::utils::run_copy_pipeline;
+use ruffle_render::bitmap::PixelRegion;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
@@ -25,12 +26,9 @@ impl ResolveBuffer {
         }
     }
 
-    pub fn new_manual(texture: wgpu::Texture) -> Self {
+    pub fn new_manual(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
         Self {
-            texture: PoolOrArcTexture::Manual((
-                texture.clone(),
-                texture.create_view(&Default::default()),
-            )),
+            texture: PoolOrArcTexture::Manual((texture, view)),
         }
     }
 
@@ -56,7 +54,6 @@ impl ResolveBuffer {
 #[derive(Debug)]
 pub struct FrameBuffer {
     texture: PoolOrArcTexture,
-    size: wgpu::Extent3d,
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,17 +94,12 @@ impl FrameBuffer {
 
         Self {
             texture: PoolOrArcTexture::Pool(texture),
-            size,
         }
     }
 
-    pub fn new_manual(texture: wgpu::Texture, size: wgpu::Extent3d) -> Self {
+    pub fn new_manual(texture: wgpu::Texture, view: wgpu::TextureView) -> Self {
         Self {
-            texture: PoolOrArcTexture::Manual((
-                texture.clone(),
-                texture.create_view(&Default::default()),
-            )),
-            size,
+            texture: PoolOrArcTexture::Manual((texture, view)),
         }
     }
 
@@ -127,10 +119,6 @@ impl FrameBuffer {
 
     pub fn take_texture(self) -> PoolOrArcTexture {
         self.texture
-    }
-
-    pub fn size(&self) -> wgpu::Extent3d {
-        self.size
     }
 }
 
@@ -233,17 +221,14 @@ impl CommandTarget {
         };
 
         let (frame_buffer, resolve_buffer) =
-            if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
+            if let RenderTargetMode::ExistingWithColor(texture, view, _) = &render_target_mode {
                 if sample_count > 1 {
                     (
                         make_pooled_frame_buffer(),
-                        Some(ResolveBuffer::new_manual(texture.clone())),
+                        Some(ResolveBuffer::new_manual(texture.clone(), view.clone())),
                     )
                 } else {
-                    (
-                        FrameBuffer::new_manual(texture.clone(), texture.size()),
-                        None,
-                    )
+                    (FrameBuffer::new_manual(texture.clone(), view.clone()), None)
                 }
             } else if sample_count > 1 {
                 (
@@ -263,7 +248,7 @@ impl CommandTarget {
                 (make_pooled_frame_buffer(), None)
             };
 
-        if let RenderTargetMode::FreshWithTexture(texture) = &render_target_mode {
+        if let RenderTargetMode::FreshWithTexture(texture, view) = &render_target_mode {
             if let Some(resolve_buffer) = &resolve_buffer {
                 encoder.copy_texture_to_texture(
                     texture.as_image_copy(),
@@ -281,7 +266,7 @@ impl CommandTarget {
                     descriptors,
                     format,
                     frame_buffer.texture.view(),
-                    &texture.create_view(&Default::default()),
+                    view,
                     sample_count,
                     encoder,
                 );
@@ -341,13 +326,27 @@ impl CommandTarget {
         &self.globals
     }
 
+    /// Whether the target was cleared with a color that isn't transparent. Nothing that is drawn
+    /// to it changes that, except for blend modes that work on a layer.
+    pub fn is_opaque(&self) -> bool {
+        self.render_target_mode
+            .color()
+            .is_some_and(|color| color.a >= 1.0)
+    }
+
+    /// The color that this would be cleared with if it was drawn to now. This only happens once.
+    pub fn take_clear_color(&self) -> Option<wgpu::Color> {
+        self.color_needs_clear
+            .set(false)
+            .ok()
+            .and_then(|()| self.render_target_mode.color())
+    }
+
     pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-        let mut load = wgpu::LoadOp::Load;
-        if self.color_needs_clear.set(false).is_ok()
-            && let Some(clear_color) = self.render_target_mode.color()
-        {
-            load = wgpu::LoadOp::Clear(clear_color);
-        }
+        let load = match self.take_clear_color() {
+            Some(clear_color) => wgpu::LoadOp::Clear(clear_color),
+            None => wgpu::LoadOp::Load,
+        };
         Some(wgpu::RenderPassColorAttachment {
             view: self.frame_buffer.view(),
             resolve_target: self.resolve_buffer.as_ref().map(|b| b.view()),
@@ -363,10 +362,14 @@ impl CommandTarget {
         self.sample_count
     }
 
+    /// The stencil buffer is empty as long as there are no masks. `has_masks` and `keeps_masks` tell
+    /// whether there are any at the start and at the end of the pass.
     pub fn stencil_attachment(
         &self,
         descriptors: &Descriptors,
         pool: &mut TexturePool,
+        has_masks: bool,
+        keeps_masks: bool,
     ) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
         let new_buffer = self.depth.get().is_none();
         let stencil = self
@@ -376,23 +379,23 @@ impl CommandTarget {
             view: stencil.view(),
             depth_ops: None,
             stencil_ops: Some(wgpu::Operations {
-                load: if new_buffer {
+                load: if new_buffer || !has_masks {
                     wgpu::LoadOp::Clear(0)
                 } else {
                     wgpu::LoadOp::Load
                 },
-                store: wgpu::StoreOp::Store,
+                store: if keeps_masks {
+                    wgpu::StoreOp::Store
+                } else {
+                    wgpu::StoreOp::Discard
+                },
             }),
         })
     }
 
-    pub fn update_blend_buffer(
-        &self,
-        descriptors: &Descriptors,
-        pool: &mut TexturePool,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> &BlendBuffer {
-        let blend_buffer = self.blend_buffer.get_or_init(|| {
+    /// A copy of this target for blending. It only contains what has been copied to it so far.
+    pub fn blend_buffer(&self, descriptors: &Descriptors, pool: &mut TexturePool) -> &BlendBuffer {
+        self.blend_buffer.get_or_init(|| {
             BlendBuffer::new(
                 descriptors,
                 self.size,
@@ -402,26 +405,41 @@ impl CommandTarget {
                     | wgpu::TextureUsages::COPY_SRC,
                 pool,
             )
-        });
+        })
+    }
+
+    pub fn update_blend_buffer(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        region: PixelRegion,
+    ) -> &BlendBuffer {
+        let blend_buffer = self.blend_buffer(descriptors, pool);
         self.ensure_cleared(encoder);
+        let origin = wgpu::Origin3d {
+            x: region.x_min,
+            y: region.y_min,
+            z: 0,
+        };
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: self
-                    .resolve_buffer
-                    .as_ref()
-                    .map(|b| b.texture())
-                    .unwrap_or_else(|| self.frame_buffer.texture()),
+                texture: self.color_texture(),
                 mip_level: 0,
-                origin: Default::default(),
+                origin,
                 aspect: Default::default(),
             },
             wgpu::TexelCopyTextureInfo {
                 texture: blend_buffer.texture(),
                 mip_level: 0,
-                origin: Default::default(),
+                origin,
                 aspect: Default::default(),
             },
-            self.frame_buffer.size(),
+            wgpu::Extent3d {
+                width: region.width(),
+                height: region.height(),
+                depth_or_array_layers: 1,
+            },
         );
         blend_buffer
     }

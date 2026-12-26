@@ -43,6 +43,11 @@ pub struct FontRendererGlyphSource {
 }
 
 impl FontRendererGlyphSource {
+    /// How many entries the caches can have before unused ones are removed. This way, text that is
+    /// only gone for a while, such as that of a closed window, can be shown again right away.
+    const MAX_CACHED_GLYPHS: usize = 512;
+    const MAX_CACHED_KERNING: usize = 8192;
+
     pub fn new(font_renderer: Box<dyn FontRenderer>) -> Self {
         Self {
             font_renderer,
@@ -123,20 +128,26 @@ impl FontRendererGlyphSource {
         if force || self.sweep_caches.replace(false) {
             self.sweep_count.set(self.sweep_count.get().wrapping_add(1));
 
-            let swept_glyphs = retain_used(&self.glyph_cache);
+            let max_glyphs = if force { 0 } else { Self::MAX_CACHED_GLYPHS };
+            let swept_glyphs = retain_used(&self.glyph_cache, max_glyphs);
             self.swept_glyphs_count
                 .set(self.swept_glyphs_count.get().wrapping_add(swept_glyphs));
 
-            let swept_kerning = retain_used(&self.kerning_cache);
+            let max_kerning = if force { 0 } else { Self::MAX_CACHED_KERNING };
+            let swept_kerning = retain_used(&self.kerning_cache, max_kerning);
             self.swept_kerning_count
                 .set(self.swept_kerning_count.get().wrapping_add(swept_kerning));
         }
     }
 }
 
-fn retain_used<K, V>(cache: &CacheMap<K, V>) -> usize {
+/// Removes the entries that weren't used since the last time, if there are more than `max_count`.
+fn retain_used<K, V>(cache: &CacheMap<K, V>, max_count: usize) -> usize {
     let mut cache = cache.borrow_mut();
     let before = cache.len();
+    if before <= max_count {
+        return 0;
+    }
     cache.retain(|_, entry| std::mem::replace(&mut entry.used, false));
     before - cache.len()
 }

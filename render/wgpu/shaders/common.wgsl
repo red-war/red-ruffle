@@ -34,6 +34,16 @@ struct common__VertexInputUv {
 /// Common uniform layout shared by all shaders.
 @group(0) @binding(0) var<uniform> common__globals: common__Globals;
 
+/// Applies a color transform to a color that is premultiplied by alpha.
+fn common__transform_color(color: vec4<f32>, mult_color: vec4<f32>, add_color: vec4<f32>) -> vec4<f32> {
+    if (color.a > 0.0) {
+        let straight = vec4<f32>(color.rgb / color.a, color.a);
+        let transformed = saturate(straight * mult_color + add_color);
+        return vec4<f32>(transformed.rgb * transformed.a, transformed.a);
+    }
+    return color;
+}
+
 /// Converts a color from linear to sRGB color space.
 fn common__linear_to_srgb(linear_: vec4<f32>) -> vec4<f32> {
     var rgb: vec3<f32> = linear_.rgb;

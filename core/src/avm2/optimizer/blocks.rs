@@ -1,7 +1,7 @@
 use crate::avm2::op::Op;
 
+use fnv::{FnvHashMap, FnvHashSet};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 
 // Represents non-overlapping slices of ops with
 // a single entry point and many exit points.
@@ -17,8 +17,8 @@ pub struct Block<'a, 'gc> {
 
 pub fn assemble_blocks<'a, 'gc>(
     code: &'a [Cell<Op<'gc>>],
-    jump_targets: &HashSet<usize>,
-) -> (Vec<Block<'a, 'gc>>, HashMap<usize, usize>) {
+    jump_targets: &FnvHashSet<usize>,
+) -> (Vec<Block<'a, 'gc>>, FnvHashMap<usize, usize>) {
     let mut block_list = Vec::with_capacity(2);
     let mut current_block_start = 0;
 
@@ -46,7 +46,7 @@ pub fn assemble_blocks<'a, 'gc>(
     }
 
     // Create a table mapping op indices to block indices.
-    let mut op_index_to_block_index_table = HashMap::new();
+    let mut op_index_to_block_index_table = FnvHashMap::default();
     for (i, block) in block_list.iter().enumerate() {
         op_index_to_block_index_table.insert(block.start_index, i);
     }

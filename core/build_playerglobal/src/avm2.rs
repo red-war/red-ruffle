@@ -704,6 +704,14 @@ fn write_native_table(data: &[u8], out_dir: &Path) -> Result<Vec<u8>, Box<dyn st
         }
     }
 
+    let rust_names = rust_paths.iter().map(|path| {
+        path.to_string()
+            .replace(' ', "")
+            .trim_start_matches("Some(crate::avm2::globals::")
+            .trim_end_matches(')')
+            .to_string()
+    });
+
     // Finally, generate the actual code.
     let rust_accessible_slots = rust_accessible_slots.into_iter().map(|(mod_name, consts)| {
         let mod_name = quote::format_ident!("{}", mod_name);
@@ -743,6 +751,12 @@ fn write_native_table(data: &[u8], out_dir: &Path) -> Result<Vec<u8>, Box<dyn st
         // from the function pointer we looked up in the table.
         pub const NATIVE_METHOD_TABLE: &[Option<crate::avm2::method::NativeMethodImpl>] = &[
             #(#rust_paths,)*
+        ];
+
+        // The paths of the functions in `NATIVE_METHOD_TABLE`, relative to `globals`.
+        // This is needed to recognize functions, as they can't be compared reliably.
+        pub const NATIVE_METHOD_NAMES: &[&str] = &[
+            #(#rust_names,)*
         ];
 
         // This is very similar to `NATIVE_METHOD_TABLE`, but we have one entry per

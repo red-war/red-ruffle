@@ -11,22 +11,15 @@ use ruffle_macros::istr;
 
 use super::class::Class;
 
+/// `I` is the type of ids. Classes have properties with smaller ones than others, since all of them
+/// together can have millions of properties.
 #[derive(Debug, Collect, Clone, Copy)]
 #[collect(no_drop)]
-pub enum Property {
-    Virtual {
-        get: Option<usize>,
-        set: Option<usize>,
-    },
-    Method {
-        disp_id: usize,
-    },
-    Slot {
-        slot_id: usize,
-    },
-    ConstSlot {
-        slot_id: usize,
-    },
+pub enum Property<I = usize> {
+    Virtual { get: Option<I>, set: Option<I> },
+    Method { disp_id: I },
+    Slot { slot_id: I },
+    ConstSlot { slot_id: I },
 }
 
 /// The type of a `Slot`/`ConstSlot` property, represented
@@ -134,14 +127,16 @@ impl<'gc> PropertyClass<'gc> {
     }
 }
 
-impl Property {
+impl Property<u32> {
     pub fn new_method(disp_id: usize) -> Self {
-        Property::Method { disp_id }
+        Property::Method {
+            disp_id: disp_id as u32,
+        }
     }
 
     pub fn new_getter(disp_id: usize) -> Self {
         Property::Virtual {
-            get: Some(disp_id),
+            get: Some(disp_id as u32),
             set: None,
         }
     }
@@ -149,15 +144,39 @@ impl Property {
     pub fn new_setter(disp_id: usize) -> Self {
         Property::Virtual {
             get: None,
-            set: Some(disp_id),
+            set: Some(disp_id as u32),
         }
     }
 
     pub fn new_slot(slot_id: usize) -> Self {
-        Property::Slot { slot_id }
+        Property::Slot {
+            slot_id: slot_id as u32,
+        }
     }
 
     pub fn new_const_slot(slot_id: usize) -> Self {
-        Property::ConstSlot { slot_id }
+        Property::ConstSlot {
+            slot_id: slot_id as u32,
+        }
+    }
+}
+
+impl From<Property<u32>> for Property {
+    fn from(property: Property<u32>) -> Self {
+        match property {
+            Property::Virtual { get, set } => Property::Virtual {
+                get: get.map(|disp_id| disp_id as usize),
+                set: set.map(|disp_id| disp_id as usize),
+            },
+            Property::Method { disp_id } => Property::Method {
+                disp_id: disp_id as usize,
+            },
+            Property::Slot { slot_id } => Property::Slot {
+                slot_id: slot_id as usize,
+            },
+            Property::ConstSlot { slot_id } => Property::ConstSlot {
+                slot_id: slot_id as usize,
+            },
+        }
     }
 }

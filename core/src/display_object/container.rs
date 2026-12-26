@@ -12,6 +12,7 @@ use crate::display_object::movie_clip::MovieClip;
 use crate::display_object::stage::Stage;
 use crate::display_object::{Depth, DisplayObject, TDisplayObject, TInteractiveObject};
 use crate::focus_tracker::TabOrder;
+use crate::sides;
 use crate::string::WStr;
 use crate::tag_utils::SwfMovieData;
 use gc_arena::{Collect, Mutation};
@@ -230,7 +231,7 @@ pub trait TDisplayObjectContainer<'gc>:
         }
 
         let this: DisplayObject<'_> = self.into();
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
 
         removed_child
     }
@@ -258,7 +259,30 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container_mut(context.gc())
             .swap_at_depth(context, this, child, depth);
 
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
+    }
+
+    /// Moves a child in the render list so that it's right behind another one, unless it already is
+    /// somewhere behind that.
+    #[no_dynamic]
+    fn keep_behind(
+        self,
+        context: &mut UpdateContext<'gc>,
+        child: DisplayObject<'gc>,
+        above: DisplayObject<'gc>,
+    ) {
+        let mut container = self.raw_container_mut(context.gc());
+        let index_of = |child| {
+            container
+                .render_list
+                .iter()
+                .position(|x| DisplayObject::ptr_eq(*x, child))
+        };
+        if let (Some(index), Some(index_above)) = (index_of(child), index_of(above))
+            && index > index_above
+        {
+            container.insert_at_id(child, index_above);
+        }
     }
 
     /// Insert a child display object into the container at a specific position
@@ -304,7 +328,7 @@ pub trait TDisplayObjectContainer<'gc>:
             dispatch_added_event(this, child, child_was_on_stage, context);
         }
 
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
     }
 
     /// Swap two children in the render list.
@@ -315,7 +339,7 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container_mut(context.gc())
             .swap_at_id(index1, index2);
         let this: DisplayObject<'_> = (*self).into();
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
     }
 
     /// Remove (and unloads) a child display object from this container's render and depth lists.
@@ -359,7 +383,7 @@ pub trait TDisplayObjectContainer<'gc>:
                 raw_container.insert_child_into_depth_list(child.depth(), child);
 
                 drop(raw_container);
-                this.invalidate_cached_bitmap();
+                this.check_cached_bitmap();
 
                 return;
             }
@@ -396,7 +420,7 @@ pub trait TDisplayObjectContainer<'gc>:
             }
 
             let this: DisplayObject<'_> = this.into();
-            this.invalidate_cached_bitmap();
+            this.check_cached_bitmap();
         }
     }
 
@@ -415,7 +439,7 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container_mut(context.gc())
             .insert_child_into_depth_list(depth, child);
 
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
     }
 
     /// Removes (without unloading) a child display object from this container's depth list.
@@ -434,7 +458,7 @@ pub trait TDisplayObjectContainer<'gc>:
             .remove_child_from_depth_list(child);
 
         let this: DisplayObject<'_> = (*self).into();
-        this.invalidate_cached_bitmap();
+        this.check_cached_bitmap();
     }
 
     /// Determine if the container is empty.
@@ -518,7 +542,8 @@ pub trait TDisplayObjectContainer<'gc>:
     #[no_dynamic]
     fn render_children(self, context: &mut RenderContext<'_, 'gc>) {
         let mut clip_depth = 0;
-        let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>)> = vec![];
+        let mut clip_depth_stack: Vec<(Depth, DisplayObject<'_>, Option<_>)> = vec![];
+        let mut scene = None;
         for child in self.iter_render_list() {
             let depth = child.depth();
 
@@ -529,33 +554,44 @@ pub trait TDisplayObjectContainer<'gc>:
             // at the same depth.
             while clip_depth > 0 && depth > clip_depth {
                 // Clear the mask stencil and pop the mask.
-                let (prev_clip_depth, clip_child) = clip_depth_stack.pop().unwrap();
+                let (prev_clip_depth, clip_child, outer_bounds) = clip_depth_stack.pop().unwrap();
                 clip_depth = prev_clip_depth;
+                context.visible_bounds = outer_bounds;
                 context.commands.deactivate_mask();
                 clip_child.render(context);
                 context.commands.pop_mask();
             }
             if child.clip_depth() > 0 && child.allow_as_mask() {
                 // Push and render the mask.
-                clip_depth_stack.push((clip_depth, child));
+                clip_depth_stack.push((clip_depth, child, context.visible_bounds));
                 clip_depth = child.clip_depth();
                 context.commands.push_mask();
                 child.render(context);
                 context.commands.activate_mask();
+                if let Some(visible) = &mut context.visible_bounds {
+                    let matrix = context.transform_stack.transform().matrix;
+                    *visible = visible.intersection(&child.render_bounds_with_transform(
+                        &(matrix * child.base().matrix()),
+                        true,
+                        &context.stage.view_matrix(),
+                    ));
+                }
             } else if child.visible() || context.commands.drawing_mask() {
                 // Either a normal visible child, or a descendant of a mask object
                 // that we're drawing. The 'visible' flag is ignored for all descendants
                 // of a mask.
-                child.render(context);
+                sides::render_child(child, context, &mut scene);
             }
         }
 
         // Pop any remaining masks.
-        for (_, clip_child) in clip_depth_stack.into_iter().rev() {
+        for (_, clip_child, outer_bounds) in clip_depth_stack.into_iter().rev() {
+            context.visible_bounds = outer_bounds;
             context.commands.deactivate_mask();
             clip_child.render(context);
             context.commands.pop_mask();
         }
+        sides::end_scene(context, scene);
     }
 }
 
@@ -1098,6 +1134,8 @@ impl<'gc> ChildContainer<'gc> {
                 Self::queue_removal(child, context);
             }
         }
+
+        context.avm1.set_has_pending_removals();
 
         let cur_depth = child.depth();
         // Note that the depth returned by AS will be offset by the `AVM_DEPTH_BIAS`, so this is really `-(cur_depth+1+AVM_DEPTH_BIAS)`

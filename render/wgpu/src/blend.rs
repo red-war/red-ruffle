@@ -61,6 +61,14 @@ impl BlendType {
         }
     }
 
+    /// Whether the shader takes what is below from the layer rather than from the surface itself.
+    pub fn uses_layer(&self) -> bool {
+        matches!(
+            self,
+            BlendType::Complex(ComplexBlend::Alpha | ComplexBlend::Erase)
+        )
+    }
+
     pub fn default_color(&self) -> wgpu::Color {
         wgpu::Color::TRANSPARENT
     }
@@ -72,6 +80,9 @@ pub enum TrivialBlend {
     Add,
     Subtract,
     Screen,
+
+    /// `ComplexBlend::Multiply`, for when it's known that the background is opaque.
+    MultiplyOpaque,
 }
 
 impl TrivialBlend {
@@ -91,6 +102,14 @@ impl TrivialBlend {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::One,
                     dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            TrivialBlend::MultiplyOpaque => wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                     operation: wgpu::BlendOperation::Add,
                 },
                 alpha: wgpu::BlendComponent::OVER,

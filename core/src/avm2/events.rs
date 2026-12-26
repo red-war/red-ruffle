@@ -4,11 +4,11 @@ use crate::avm2::Avm2;
 use crate::avm2::activation::Activation;
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::slots::flash_events_event_dispatcher as slots;
-use crate::avm2::object::{EventObject, FunctionObject, Object, TObject as _};
+use crate::avm2::object::{EventObject, FunctionObject, FunctionObjectWeak, Object, TObject as _};
 use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
 use fnv::FnvHashMap;
-use gc_arena::Collect;
+use gc_arena::{Collect, Gc, Mutation};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -214,25 +214,37 @@ impl<'gc> DispatchList<'gc> {
     /// more than one priority (since we can't enforce that with clever-er data
     /// structure selection). If an event handler already exists, it will not
     /// be added again, and this function will silently fail.
+    ///
+    /// With `use_weak_reference`, the handler will be gone from this list once
+    /// nothing else refers to it. For a method, that's when the object is gone
+    /// that it's bound to.
     pub fn add_event_listener(
         &mut self,
         event: AvmString<'gc>,
         priority: i32,
         handler: FunctionObject<'gc>,
         use_capture: bool,
+        use_weak_reference: bool,
+        mc: &Mutation<'gc>,
     ) {
-        let new_handler = EventHandler::new(handler, use_capture);
+        let mut new_handler = EventHandler::new(handler, use_capture);
 
-        if let Some(event_sheaf) = self.get_event(event) {
-            for other_set in event_sheaf.values() {
-                if other_set.contains(&new_handler) {
-                    return;
+        for other_set in self.get_event_mut(event).values_mut() {
+            if let Some(other) = other_set.iter_mut().find(|other| **other == new_handler) {
+                if !use_weak_reference {
+                    other.handler = new_handler.handler;
                 }
+                return;
             }
         }
 
-        self.get_event_priority_mut(event, priority)
-            .push(new_handler);
+        if use_weak_reference {
+            new_handler.handler = Listener::Weak(FunctionObjectWeak(Gc::downgrade(handler.0)));
+        }
+
+        let handlers = self.get_event_priority_mut(event, priority);
+        handlers.retain(|handler| handler.get(mc).is_some());
+        handlers.push(new_handler);
     }
 
     /// Remove an event handler from this dispatch list.
@@ -255,16 +267,28 @@ impl<'gc> DispatchList<'gc> {
     }
 
     /// Determine if there are any event listeners in this dispatch list.
-    pub fn has_event_listener(&self, event: AvmString<'gc>) -> bool {
+    pub fn has_event_listener(&self, event: AvmString<'gc>, mc: &Mutation<'gc>) -> bool {
         if let Some(event_sheaf) = self.get_event(event) {
             for set in event_sheaf.values() {
-                if !set.is_empty() {
+                if set.iter().any(|handler| handler.get(mc).is_some()) {
                     return true;
                 }
             }
         }
 
         false
+    }
+
+    /// Yield all event handlers on this dispatch list, along with the type of
+    /// the events that they are for.
+    pub fn iter(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> impl Iterator<Item = (AvmString<'gc>, FunctionObject<'gc>)> {
+        self.0.iter().flat_map(move |(event, sheaf)| {
+            let handlers = sheaf.values().flatten();
+            handlers.filter_map(move |handler| Some((*event, handler.get(mc)?)))
+        })
     }
 
     /// Yield the event handlers on this dispatch list for a given event.
@@ -279,13 +303,14 @@ impl<'gc> DispatchList<'gc> {
         &'a mut self,
         event: AvmString<'gc>,
         use_capture: bool,
+        mc: &'a Mutation<'gc>,
     ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
         self.get_event_mut(event)
             .iter()
             .rev()
             .flat_map(|(_p, v)| v.iter())
             .filter(move |eh| eh.use_capture == use_capture)
-            .map(|eh| eh.handler)
+            .filter_map(|eh| eh.get(mc))
     }
 }
 
@@ -300,7 +325,7 @@ impl Default for DispatchList<'_> {
 #[collect(no_drop)]
 struct EventHandler<'gc> {
     /// The event handler to call.
-    handler: FunctionObject<'gc>,
+    handler: Listener<'gc>,
 
     /// Indicates if this handler should only be called for capturing events
     /// (when `true`), or if it should only be called for bubbling and
@@ -308,19 +333,42 @@ struct EventHandler<'gc> {
     use_capture: bool,
 }
 
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+enum Listener<'gc> {
+    Strong(FunctionObject<'gc>),
+    Weak(FunctionObjectWeak<'gc>),
+}
+
 impl<'gc> EventHandler<'gc> {
     fn new(handler: FunctionObject<'gc>, use_capture: bool) -> Self {
         Self {
-            handler,
+            handler: Listener::Strong(handler),
             use_capture,
+        }
+    }
+
+    /// The event handler to call, unless it was a weak reference to something that's gone.
+    fn get(&self, mc: &Mutation<'gc>) -> Option<FunctionObject<'gc>> {
+        match &self.handler {
+            Listener::Strong(handler) => Some(*handler),
+            Listener::Weak(handler) => handler.0.upgrade(mc).map(FunctionObject),
+        }
+    }
+
+    /// This is only good for comparisons. A weak reference still keeps the address from being used
+    /// for something else.
+    fn address(&self) -> *const () {
+        match &self.handler {
+            Listener::Strong(handler) => Gc::as_ptr(handler.0).cast(),
+            Listener::Weak(handler) => handler.0.as_ptr().cast(),
         }
     }
 }
 
 impl PartialEq for EventHandler<'_> {
     fn eq(&self, rhs: &Self) -> bool {
-        self.use_capture == rhs.use_capture
-            && std::ptr::eq(self.handler.as_ptr(), rhs.handler.as_ptr())
+        self.use_capture == rhs.use_capture && std::ptr::eq(self.address(), rhs.address())
     }
 }
 
@@ -329,7 +377,7 @@ impl Eq for EventHandler<'_> {}
 impl Hash for EventHandler<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.use_capture.hash(state);
-        self.handler.as_ptr().hash(state);
+        self.address().hash(state);
     }
 }
 
@@ -380,7 +428,7 @@ fn dispatch_event_to_target<'gc>(
     let handlers: Vec<FunctionObject<'gc>> = dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal dispatch list is missing during dispatch!")
-        .iter_event_handlers(name, use_capture)
+        .iter_event_handlers(name, use_capture, activation.gc())
         .collect();
 
     if !handlers.is_empty() {

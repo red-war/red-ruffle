@@ -20,17 +20,20 @@ package flash.utils {
         public static native function get defaultObjectEncoding():uint;
         public static native function set defaultObjectEncoding(encoding:uint):void;
 
+        [Ruffle(FastCall)]
         public native function get bytesAvailable():uint;
 
         public native function get endian():String;
         public native function set endian(value:String):void;
 
+        [Ruffle(FastCall)]
         public native function get length():uint;
         public native function set length(value:uint):void;
 
         public native function get objectEncoding():uint;
         public native function set objectEncoding(value:uint):void;
 
+        [Ruffle(FastCall)]
         public native function get position():uint;
         public native function set position(value:uint):void;
 

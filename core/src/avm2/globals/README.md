@@ -87,7 +87,8 @@ As an optimization, native methods defined in playerglobals can be annotated wit
 However, the following conditions must all be met before declaring a method
 `FastCall`:
 
-- the method is declared as `static`, or the class the method is declared in is `final`;
+- the method is declared as `static`, or the class the method is declared in is `final`, or it's
+  a getter (these are also called directly if the class of the object isn't known in advance);
 - the method does not use default values for any of its arguments;
 - the method does not use `...rest` arguments;
 - the Rust function that defines the method does not throw exceptions (does not ever return `Err`);

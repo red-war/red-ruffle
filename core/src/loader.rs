@@ -26,7 +26,7 @@ use crate::backend::ui::{
     DialogResultFuture, FileDialogResult, MultiDialogResultFuture, MultiFileDialogResult,
 };
 use crate::bitmap::bitmap_data::BitmapData;
-use crate::bitmap::bitmap_data::Color;
+use crate::bitmap::pixels::Pixels;
 use crate::context::{ActionQueue, ActionType, UpdateContext};
 use crate::display_object::{
     DisplayObject, MovieClip, MovieClipHandle, TDisplayObject, TDisplayObjectContainer,
@@ -46,6 +46,7 @@ use indexmap::IndexMap;
 use memchr::memmem;
 use ruffle_common::tag_utils::LoadBytesInfo;
 use ruffle_macros::istr;
+use ruffle_render::bitmap::BitmapSize;
 use ruffle_render::utils::{JpegTagFormat, determine_jpeg_tag_format};
 use slotmap::{SlotMap, new_key_type};
 use std::fmt;
@@ -1881,16 +1882,19 @@ impl<'gc> MovieLoader<'gc> {
 
                 // This will construct AVM2-side objects even under AVM1, but it doesn't matter,
                 // since Bitmap and BitmapData never have AVM1-side objects.
-                let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None, None)?;
-
-                let transparency = bitmap.format().supports_transparency();
-                let bitmapdata = BitmapData::new_with_pixels(
-                    activation.gc(),
-                    bitmap.width(),
-                    bitmap.height(),
-                    transparency,
-                    bitmap.as_colors().map(Color::from).collect(),
-                );
+                let size = BitmapSize {
+                    width: movie.width().to_pixels() as u32,
+                    height: movie.height().to_pixels() as u32,
+                };
+                let (pixels, transparency) =
+                    Pixels::decode("jpeg", &[data, &[], &[]], size, || {
+                        ruffle_render::utils::decode_define_bits_jpeg(data, None, None)
+                    })?;
+                let mut bitmapdata =
+                    BitmapData::from_picture(activation.gc(), pixels, transparency);
+                if !from_bytes {
+                    bitmapdata = bitmapdata.with_origin(activation.gc(), &url);
+                }
 
                 let bitmapdata_avm2 =
                     BitmapDataObject::from_bitmap_data(activation.context, bitmapdata);
@@ -2237,6 +2241,11 @@ impl<'gc> MovieLoader<'gc> {
                     && dobj.as_movie_clip().is_none()
                 {
                     loader_info.fire_init_and_complete_events(uc, status, redirected);
+
+                    // There's no movie here whose first frame `run_exit_frame` could wait for, and
+                    // the loader would keep everything alive that listens to it.
+                    uc.load_manager.remove_loader(handle);
+                    return Ok(());
                 }
             }
         }

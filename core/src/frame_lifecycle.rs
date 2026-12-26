@@ -78,9 +78,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
-    OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.enter_frame(context);
-    });
+    OrphanManager::enter_frame(context);
     stage.enter_frame(context);
 
     *context.frame_phase = FramePhase::Construct;

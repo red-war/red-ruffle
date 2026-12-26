@@ -32,12 +32,13 @@ use crate::display_object::{
 };
 use crate::drawing::Drawing;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
-use crate::font::{Font, FontType};
+use crate::font::{Font, FontType, GlyphOutline};
 use crate::frame_lifecycle::{FramePhase, run_inner_goto_frame};
 use crate::library::MovieLibrary;
 use crate::limits::ExecutionLimit;
 use crate::loader::LoadManager;
 use crate::loader::{self, ContentType};
+use crate::sides;
 use crate::streams::NetStream;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString};
 use crate::tag_utils::{self, ControlFlow, Error, SwfMovie, SwfMovieData, SwfSlice, SwfStream};
@@ -390,6 +391,8 @@ impl<'gc> MovieClip<'gc> {
             "Called replace_movie on a clip with LoaderInfo set"
         );
 
+        write.base.base.clear_enter_frame_idle();
+        write.base.base.clear_construction_idle();
         write.base.base.reset_for_movie_load();
         write.base.base.set_is_root(is_root);
 
@@ -856,6 +859,7 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
         self.0.last_queued_script_frame.set(frame);
+        self.base().clear_construction_idle();
     }
 
     pub fn set_programmatically_played(self) {
@@ -1519,6 +1523,7 @@ impl<'gc> MovieClip<'gc> {
         }
 
         self.0.queued_script_frame.set(self.0.current_frame.get());
+        self.base().clear_construction_idle();
         if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
             // We explicitly clear this variable since AS3 may later GOTO back
             // to the already-ran frame. Since the frame number *has* changed
@@ -1682,6 +1687,7 @@ impl<'gc> MovieClip<'gc> {
 
         let frame_before_rewind = self.current_frame();
         self.base().set_skip_next_enter_frame(false);
+        self.base().clear_construction_idle();
 
         // Flash gotos are tricky:
         // 1) Conceptually, a goto should act like the playhead is advancing forward or
@@ -1791,6 +1797,9 @@ impl<'gc> MovieClip<'gc> {
         }
         let hit_target_frame = self.0.current_frame() == frame;
 
+        // Children that the ones created below have to stay behind of, by the depth of the latter.
+        let mut covering_children: SmallVec<[(Depth, DisplayObject<'gc>); 4]> = SmallVec::new();
+
         if is_rewind {
             // Remove all display objects that were created after the
             // destination frame.
@@ -1809,6 +1818,26 @@ impl<'gc> MovieClip<'gc> {
                 .iter_render_list()
                 .filter(|child| !self.survives_rewind(*child, &final_placements, frame))
                 .collect();
+
+            // A new object takes the place of the old one at the same depth. That's only not the
+            // case by itself if there are children of scripts, since those don't have a depth.
+            if self
+                .iter_render_list()
+                .any(|child| child.placed_by_avm2_script())
+            {
+                let stays = |child: &DisplayObject<'gc>| {
+                    child.placed_by_avm2_script()
+                        || !children.iter().any(|c| DisplayObject::ptr_eq(*c, *child))
+                };
+                for (index, child) in self.iter_render_list().enumerate() {
+                    if !stays(&child)
+                        && final_placements.contains_key(&child.depth())
+                        && let Some(above) = self.iter_render_list().skip(index + 1).find(stays)
+                    {
+                        covering_children.push((child.depth(), above));
+                    }
+                }
+            }
 
             for child in children {
                 if !child.placed_by_avm2_script() {
@@ -1868,6 +1897,13 @@ impl<'gc> MovieClip<'gc> {
                     {
                         // Set the place frame to the frame where the object *would* have been placed.
                         child.set_place_frame(params.frame);
+
+                        let depth = params.depth();
+                        if let Some((_, above)) =
+                            covering_children.iter().find(|(d, _)| *d == depth)
+                        {
+                            clip.keep_behind(context, child, *above);
+                        }
                     }
                 }
                 _ => {
@@ -2183,6 +2219,7 @@ impl<'gc> MovieClip<'gc> {
             }
             frame_scripts[index] = Some(callable);
             if frame_id == current_frame {
+                self.base().clear_construction_idle();
                 if *context.frame_phase == FramePhase::FrameScripts {
                     context.frame_script_cleanup_queue.push_back(self);
                 } else {
@@ -2537,6 +2574,21 @@ impl<'gc> MovieClip<'gc> {
         }
     }
 
+    /// Whether constructing the current frame or running its script again would do nothing.
+    fn is_frame_complete(self) -> bool {
+        if !self.movie().is_action_script_3() {
+            return true;
+        }
+
+        let frame = self.0.queued_script_frame.get();
+        self.0.object2.get().is_some()
+            && self.0.initialized()
+            && !self.0.loop_queued()
+            && self.0.queued_goto.get().is_none()
+            && !self.is_executing_avm2_frame_script()
+            && (self.last_queued_script_frame() == Some(frame) || !self.has_frame_script(frame))
+    }
+
     fn check_has_pending_script(self) {
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
         self.set_has_pending_script(has_pending_script);
@@ -2560,6 +2612,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
+            if child.base().enter_frame_idle() {
+                continue;
+            }
             if skip_frame {
                 // If we're skipping our current frame, then we want to skip it for our children
                 // as well. This counts as the skipped frame for any children that already
@@ -2605,6 +2660,15 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                 }
             }
         }
+
+        if !self.playing()
+            && self.0.queued_tags.borrow().is_empty()
+            && self
+                .iter_render_list()
+                .all(|child| child.base().enter_frame_idle())
+        {
+            self.base().set_enter_frame_idle();
+        }
     }
 
     /// Construct objects placed on this frame.
@@ -2639,6 +2703,10 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     .0
                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
                 for child in self.iter_render_list() {
+                    if child.base().construction_idle() {
+                        continue;
+                    }
+
                     // Under some conditions, we won't run `construct_frame` on
                     // a not-yet-constructed child
                     if child.object2().is_none() {
@@ -2676,13 +2744,23 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         self.run_local_frame_scripts(context);
 
         for child in self.iter_render_list() {
-            child.run_frame_scripts(context);
+            if !child.base().construction_idle() {
+                child.run_frame_scripts(context);
+            }
+        }
+
+        if self.is_frame_complete()
+            && self
+                .iter_render_list()
+                .all(|child| child.base().construction_idle())
+        {
+            self.base().set_construction_idle();
         }
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
         if let Some(drawing) = self.drawing() {
-            drawing.render(context);
+            sides::render_drawing(&drawing, context);
         }
         self.render_children(context);
     }
@@ -3389,6 +3467,9 @@ impl<'gc> MovieClipData<'gc> {
 
     fn set_playing(&self, value: bool) {
         self.set_flag(MovieClipFlags::PLAYING, value);
+        if value {
+            self.base.base.clear_enter_frame_idle();
+        }
     }
 
     fn programmatically_played(&self) -> bool {
@@ -3405,6 +3486,7 @@ impl<'gc> MovieClipData<'gc> {
 
     fn set_loop_queued(&self) {
         self.set_flag(MovieClipFlags::LOOP_QUEUED, true);
+        self.base.base.clear_construction_idle();
     }
 
     fn unset_loop_queued(&self) {
@@ -3797,15 +3879,24 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         Ok(())
     }
 
+    /// Returns the outline of the glyph that the reader has got to.
+    fn glyph_outline(&self, reader: &SwfStream<'a>) -> GlyphOutline {
+        GlyphOutline::Data(self.swf_data.to_unbounded_subslice(reader.get_ref()))
+    }
+
     #[inline]
     fn define_font_1(
         &self,
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_1()?;
+        let font = reader.read_define_font_1_with(|reader| {
+            let outline = self.glyph_outline(reader);
+            reader.read_glyph_shape()?;
+            Ok(outline)
+        })?;
         let font_id = font.id;
-        let font_object = Font::from_font1_tag(context.gc(), context.renderer, font);
+        let font_object = Font::from_font1_tag(context.gc(), font);
         self.library_mut(context)
             .register_character(font_id, Character::Font(font_object));
         Ok(())
@@ -3817,7 +3908,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(2)?;
+        let font = reader.read_define_font_2_with(2, |reader| Ok(self.glyph_outline(reader)))?;
         let font_id = font.id;
         let font_object = Font::from_font2_tag(
             context.gc(),
@@ -3837,7 +3928,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         context: &mut UpdateContext<'gc>,
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
-        let font = reader.read_define_font_2(3)?;
+        let font = reader.read_define_font_2_with(3, |reader| Ok(self.glyph_outline(reader)))?;
         let font_id = font.id;
         let font_object = Font::from_font2_tag(
             context.gc(),

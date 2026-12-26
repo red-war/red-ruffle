@@ -12,7 +12,7 @@ use crate::avm2::error::{
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::method::{Method, MethodAssociation, NativeMethodImpl};
 use crate::avm2::object::{ClassObject, Object, scriptobject_allocator};
-use crate::avm2::script::TranslationUnit;
+use crate::avm2::script::{AbcMethodBody, TranslationUnit};
 use crate::avm2::traits::{Trait, TraitKind};
 use crate::avm2::value::Value;
 use crate::avm2::vtable::{VTable, VTableInitError};
@@ -22,7 +22,7 @@ use bitflags::bitflags;
 use fnv::FnvHashMap;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::{OnceLock, RefLock};
-use gc_arena::{Collect, Gc, Lock, Mutation};
+use gc_arena::{Collect, Finalization, Gc, Lock, Mutation};
 use swf::avm2::types::Trait as AbcTrait;
 
 use std::cell::{Cell, Ref};
@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use swf::avm2::types::{Method as AbcMethod, MethodBody as AbcMethodBody};
+use swf::avm2::types::Method as AbcMethod;
 
 bitflags! {
     /// All possible attributes for a given class.
@@ -148,8 +148,13 @@ pub struct ClassData<'gc> {
     /// properties that would match.
     traits: OnceLock<Box<[Trait<'gc>]>>,
 
-    /// The class' vtable.
+    /// The class' vtable. It's only made once something asks for it, since movies can have thousands of
+    /// classes that they never use.
     vtable: OnceLock<VTable<'gc>>,
+
+    /// The number of slots in the vtable.
+    #[collect(require_static)]
+    slot_count: Cell<usize>,
 
     /// The customization point for `Class(args...)` without `new`
     /// If None, a simple coercion is done.
@@ -229,6 +234,7 @@ impl<'gc> ClassData<'gc> {
             instance_init: None,
             traits: OnceLock::new(),
             vtable: OnceLock::new(),
+            slot_count: Cell::new(0),
             call_handler: None,
             custom_constructor: None,
             linked_class: Lock::new(ClassLink::Unlinked),
@@ -244,6 +250,11 @@ impl<'gc> ClassData<'gc> {
 impl<'gc> Class<'gc> {
     pub fn as_ptr(self) -> *const () {
         Gc::as_ptr(self.0).cast()
+    }
+
+    /// Whether the garbage collector hasn't found anything that refers to this class.
+    pub fn is_dead(self, fc: &Finalization<'gc>) -> bool {
+        Gc::is_dead(fc, self.0)
     }
 
     /// Create an unlinked class from its name, superclass, and traits.
@@ -825,7 +836,7 @@ impl<'gc> Class<'gc> {
         let _ = unlock!(write, ClassData, vtable).set(VTable::empty(mc));
     }
 
-    /// Initialize the vtable and interfaces of this Class.
+    /// Initialize the interfaces of this Class, and make sure that it can have a vtable.
     pub fn init_vtable(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
         let interfaces = self.gather_interfaces(activation)?;
 
@@ -835,7 +846,7 @@ impl<'gc> Class<'gc> {
         Ok(())
     }
 
-    /// Given a list of interfaces, initialize the vtable and interfaces of this Class.
+    /// Given a list of interfaces, do the same as `init_vtable`.
     /// This is useful when you want to create a class without an Activation and
     /// you already know which interfaces it has.
     pub fn init_vtable_with_interfaces(
@@ -853,15 +864,8 @@ impl<'gc> Class<'gc> {
 
         let write = Gc::write(context.gc(), self.0);
 
-        // The order is important here, as the VTable constructor needs the full list of interfaces.
         let _ = unlock!(write, ClassData, all_interfaces).set(interfaces);
-        let _ = unlock!(write, ClassData, vtable).set(VTable::new_with_interface_properties(
-            self,
-            None,
-            None,
-            self.0.super_class.map(|c| c.vtable()),
-            context,
-        )?);
+        self.0.slot_count.set(VTable::count_slots(self)?);
 
         Ok(())
     }
@@ -996,8 +1000,27 @@ impl<'gc> Class<'gc> {
         false
     }
 
-    pub fn vtable(self) -> VTable<'gc> {
-        *self.0.vtable.get().expect("VTable not yet initialized!")
+    pub fn vtable(self, context: &UpdateContext<'gc>) -> VTable<'gc> {
+        if let Some(vtable) = self.0.vtable.get() {
+            return *vtable;
+        }
+        assert!(
+            self.0.all_interfaces.get().is_some(),
+            "VTable not yet initialized!"
+        );
+
+        let superclass_vtable = self.super_class().map(|c| c.vtable(context));
+        let vtable =
+            VTable::new_with_interface_properties(self, None, None, superclass_vtable, context)
+                .expect("The slots were checked by `init_vtable`");
+        let write = Gc::write(context.gc(), self.0);
+        let _ = unlock!(write, ClassData, vtable).set(vtable);
+        vtable
+    }
+
+    /// The number of slots in the vtable of this class. This is known without making the vtable.
+    pub fn slot_count(self) -> usize {
+        self.0.slot_count.get()
     }
 
     pub fn dollar_removed_name(self, mc: &Mutation<'gc>) -> QName<'gc> {

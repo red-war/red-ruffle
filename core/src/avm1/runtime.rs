@@ -87,6 +87,9 @@ pub struct Avm1<'gc> {
     /// The list of all movie clips in execution order.
     clip_exec_list: Option<MovieClip<'gc>>,
 
+    /// Whether there are display objects to remove at the start of the next frame.
+    has_pending_removals: bool,
+
     /// If getBounds / getRect is called on a MovieClip with invalid bounds and the
     /// target space is identical to the origin space, but the target is not the
     /// MovieClip itself, the call can return either the default invalid rectangle
@@ -126,6 +129,7 @@ impl<'gc> Avm1<'gc> {
             max_recursion_depth: 255,
             has_mouse_listener: false,
             clip_exec_list: None,
+            has_pending_removals: false,
 
             use_new_invalid_bounds_value: false,
             lazy_initialized_prototypes: Vec::new(),
@@ -441,6 +445,10 @@ impl<'gc> Avm1<'gc> {
         self.registers.get_mut(id)
     }
 
+    pub fn set_has_pending_removals(&mut self) {
+        self.has_pending_removals = true;
+    }
+
     /// Find all display objects with negative depth recursively
     ///
     /// If an object is pending removal due to being removed by a removeObject tag on the previous frame,
@@ -465,6 +473,10 @@ impl<'gc> Avm1<'gc> {
     /// Remove all display objects pending removal
     /// See [`find_display_objects_pending_removal`] for details
     fn remove_pending(context: &mut UpdateContext<'gc>) {
+        if !context.avm1.has_pending_removals {
+            return;
+        }
+
         // Storage for objects to remove
         // Have to do this in two passes to avoid borrow-mut while already borrowed
         let mut out = Vec::new();
@@ -472,6 +484,11 @@ impl<'gc> Avm1<'gc> {
         // Find objects to remove
         for level in context.stage.iter_render_list() {
             Self::find_display_objects_pending_removal(level, &mut out);
+        }
+
+        // Those that aren't on the stage at the moment have to be looked for again.
+        if !out.is_empty() {
+            context.avm1.has_pending_removals = false;
         }
 
         for &child in &out {

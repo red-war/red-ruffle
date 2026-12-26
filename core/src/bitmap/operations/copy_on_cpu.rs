@@ -26,6 +26,13 @@ pub fn copy_on_cpu<'gc>(
 
     if dest_is_source {
         copy_on_cpu_self(&mut dest, source_region, dest_region, blend);
+    } else if !blend
+        && (dest.transparency() || !source.transparency())
+        && dest.is_plain()
+        && dest_region == dest.full_region()
+        && let Some(pixels) = source.share_area(context, source_region, renderer)
+    {
+        dest.set_pixels(pixels);
     } else {
         let source = source.read_area(source_region, renderer);
 
@@ -41,16 +48,17 @@ pub fn copy_on_cpu<'gc>(
                 && dest_region.height() == source.height()
             {
                 // Copying an entire texture that's the same size and type? Just replace the whole thing
-                dest.raw_pixels_mut().copy_from_slice(source.raw_pixels());
+                dest.raw_pixels_mut().copy_from_slice(&source.pixels());
             } else {
                 let width = dest_region.width() as usize;
                 for y in 0..dest_region.height() {
-                    let src_start =
-                        (source_region.x_min + (source_region.y_min + y) * source.width()) as usize;
+                    let src_row = source.raw_row(
+                        source_region.y_min + y,
+                        source_region.x_min..source_region.x_min + dest_region.width(),
+                    );
                     let dest_start =
                         (dest_region.x_min + (dest_region.y_min + y) * dest.width()) as usize;
-                    dest.raw_pixels_mut()[dest_start..dest_start + width]
-                        .copy_from_slice(&source.raw_pixels()[src_start..src_start + width]);
+                    dest.raw_pixels_mut()[dest_start..dest_start + width].copy_from_slice(&src_row);
                 }
             }
         } else {
@@ -61,16 +69,17 @@ pub fn copy_on_cpu<'gc>(
 
             let width = dest_region.width() as usize;
             for y in 0..dest_region.height() {
-                let src_start =
-                    (source_region.x_min + (source_region.y_min + y) * source.width()) as usize;
+                let src_row = source.raw_row(
+                    source_region.y_min + y,
+                    source_region.x_min..source_region.x_min + dest_region.width(),
+                );
                 let dest_start =
                     (dest_region.x_min + (dest_region.y_min + y) * dest.width()) as usize;
                 let dest_row = &mut dest.raw_pixels_mut()[dest_start..dest_start + width];
-                let src_row = &source.raw_pixels()[src_start..src_start + width];
                 if blend {
                     // Keep the `opaque` check inside the loop: LLVM if-converts it and
                     // vectorizes the whole body, measurably better than two split loops.
-                    for (dest, src) in dest_row.iter_mut().zip(src_row) {
+                    for (dest, src) in dest_row.iter_mut().zip(&*src_row) {
                         let mut color = dest.blend_over(src);
                         if opaque {
                             color = color.with_alpha(255);
@@ -81,11 +90,16 @@ pub fn copy_on_cpu<'gc>(
                     // `!blend` with a transparent dest always takes the copy branch
                     // above, so the dest is opaque here.
                     debug_assert!(opaque);
-                    for (dest, src) in dest_row.iter_mut().zip(src_row) {
+                    for (dest, src) in dest_row.iter_mut().zip(&*src_row) {
                         *dest = src.to_un_multiplied_alpha().with_alpha(255);
                     }
                 }
             }
+        }
+
+        // Usually nobody reads all of that again
+        if source_region == source.full_region() {
+            source.release_pixels();
         }
     }
 

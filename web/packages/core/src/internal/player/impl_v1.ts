@@ -4,7 +4,10 @@ import type {
     DataLoadOptions,
     URLLoadOptions,
 } from "../../public/config/index.js";
-import type { MovieMetadata } from "../../public/player/index.js";
+import type {
+    MovieMetadata,
+    PlayerPerformance,
+} from "../../public/player/index.js";
 
 export class PlayerV1Impl implements PlayerV1 {
     #inner: InnerPlayer;
@@ -54,6 +57,18 @@ export class PlayerV1Impl implements PlayerV1 {
 
     set volume(value: number) {
         this.#inner.volume = value;
+    }
+
+    get performance(): PlayerPerformance | null {
+        return this.#inner.performance;
+    }
+
+    setFitWindows(fit: boolean): void {
+        this.#inner.setFitWindows(fit);
+    }
+
+    setFooterHeight(height: number): void {
+        this.#inner.setFooterHeight(height);
     }
 
     get fullscreenEnabled(): boolean {

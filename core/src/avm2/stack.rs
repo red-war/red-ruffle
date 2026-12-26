@@ -6,6 +6,8 @@ use crate::avm2::value::Value;
 use gc_arena::collect::Trace;
 use gc_arena::{Collect, Gc, Mutation};
 use std::cell::Cell;
+use std::mem::MaybeUninit;
+use std::ops::Range;
 
 const PREALLOCATED_STACK_SIZE: usize = 200000;
 
@@ -45,13 +47,7 @@ impl<'gc> Stack<'gc> {
 
     /// Returns a slice of stack data for the specified method
     pub fn get_frame_for_method(&self, method: Method<'gc>) -> StackFrame<'_, 'gc> {
-        // Calculate the frame size
-        let body = method
-            .body()
-            .expect("Cannot execute non-native method without body");
-        let frame_size = body.max_stack as usize + body.num_locals as usize;
-
-        self.get_frame(frame_size)
+        self.get_frame(method.max_stack() + method.num_locals())
     }
 
     /// Returns a slice of stack data with the specified size, starting at the
@@ -93,6 +89,24 @@ unsafe impl<'gc> Collect<'gc> for StackData<'gc> {
     }
 }
 
+/// Does the same as `Cell::get`, but always reads the value in two halves.
+///
+/// Most values have been written right before that, often in halves. Processors take several times as
+/// long to read something at once while its parts are still on their way to the memory.
+#[inline(always)]
+fn read<'gc>(cell: &Cell<Value<'gc>>) -> Value<'gc> {
+    const { assert!(size_of::<Value>() == size_of::<[MaybeUninit<u64>; 2]>()) };
+    let halves = cell.as_ptr().cast::<MaybeUninit<u64>>();
+    // SAFETY: This is as large as a value, and has the same alignment. Nobody writes to the cell in the
+    // meantime. The accesses are only volatile to keep the compiler from joining them.
+    unsafe {
+        std::mem::transmute::<[MaybeUninit<u64>; 2], Value<'gc>>([
+            halves.read_volatile(),
+            halves.add(1).read_volatile(),
+        ])
+    }
+}
+
 /// A stack frame for a particular method. Despite its name, this stores both
 /// method locals and method stack.
 pub struct StackFrame<'a, 'gc> {
@@ -118,8 +132,16 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
     /// Push a value onto the operand stack.
     #[inline(always)]
     pub fn push(&self, value: Value<'gc>) {
-        self.data[self.stack_pointer.get()].set(value);
+        self.entry(self.stack_pointer.get()).set(value);
         self.stack_pointer.set(self.stack_pointer.get() + 1);
+    }
+
+    #[inline(always)]
+    fn entry(&self, index: usize) -> &'a Cell<Value<'gc>> {
+        debug_assert!(index < self.data.len());
+        // SAFETY: Native functions have a fixed number of arguments. For all others, the verifier
+        // has made sure that they stay within the size of the frame that they've declared.
+        unsafe { self.data.get_unchecked(index) }
     }
 
     /// Retrieve the top-most value on the operand stack.
@@ -127,28 +149,28 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
     pub fn pop(&self) -> Value<'gc> {
         self.stack_pointer.set(self.stack_pointer.get() - 1);
 
-        self.data[self.stack_pointer.get()].get()
+        read(self.entry(self.stack_pointer.get()))
     }
 
     /// Peek the n-th value from the end of the operand stack.
     #[inline(always)]
     pub fn peek(&self, index: usize) -> Value<'gc> {
-        self.data[self.stack_pointer.get() - index - 1].get()
+        read(self.entry(self.stack_pointer.get() - index - 1))
     }
 
     #[inline(always)]
     pub fn stack_top(&self) -> &'a Cell<Value<'gc>> {
-        &self.data[self.stack_pointer.get() - 1]
+        self.entry(self.stack_pointer.get() - 1)
     }
 
     #[inline(always)]
     pub fn value_at(&self, index: usize) -> Value<'gc> {
-        self.data[index].get()
+        read(self.entry(index))
     }
 
     #[inline(always)]
     pub fn set_value_at(&self, index: usize, value: Value<'gc>) {
-        self.data[index].set(value);
+        self.entry(index).set(value);
     }
 
     #[inline(always)]
@@ -159,6 +181,18 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
         self.set_stack_pointer(base);
 
         &self.data[base..base + arg_count]
+    }
+
+    /// Like `pop_args`, but leaves them on the operand stack.
+    pub fn peek_args(&self, arg_count: u32) -> &'a [Cell<Value<'gc>>] {
+        let end = self.stack_pointer.get();
+
+        &self.data[end - arg_count as usize..end]
+    }
+
+    /// Get a range of the entries, starting with the locals.
+    pub fn values(&self, range: Range<usize>) -> &'a [Cell<Value<'gc>>] {
+        &self.data[range]
     }
 
     #[inline(always)]

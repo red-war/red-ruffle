@@ -11,7 +11,7 @@ use crate::avm2::error::{
     make_error_1108, make_error_1119, make_error_1123, make_error_1127, make_error_1506,
     make_null_or_undefined_error,
 };
-use crate::avm2::function::FunctionArgs;
+use crate::avm2::function::{BoundMethod, FunctionArgs};
 use crate::avm2::method::{Method, NativeMethodImpl, ResolvedParamConfig};
 use crate::avm2::object::TObject;
 use crate::avm2::object::{
@@ -21,6 +21,7 @@ use crate::avm2::object::{
 use crate::avm2::op::{LookupSwitch, Op};
 use crate::avm2::scope::{Scope, ScopeChain, search_scope_stack};
 use crate::avm2::script::Script;
+use crate::avm2::search::{Search, Wanted};
 use crate::avm2::stack::StackFrame;
 use crate::avm2::value::Value;
 use crate::avm2::{Avm2, Error};
@@ -31,6 +32,10 @@ use gc_arena::Gc;
 use ruffle_macros::istr;
 use std::cell::Cell;
 use swf::avm2::types::MethodFlags as AbcMethodFlags;
+
+mod decoder;
+mod decompressor;
+mod watch;
 
 /// Represents a single activation of a given AVM2 function or keyframe.
 pub struct Activation<'a, 'gc: 'a> {
@@ -219,13 +224,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         for (i, param_config) in signature.iter().enumerate().take(user_arguments.len()) {
             let arg = user_arguments.get_at(i);
 
-            let coerced_arg = if let Some(param_class) = param_config.param_type {
-                arg.coerce_to_type(self, param_class)?
+            if let Some(param_class) = param_config.param_type
+                && !arg.has_type_exactly(param_class)
+            {
+                let coerced_arg = arg.coerce_to_type(self, param_class)?;
+                self.push_stack(coerced_arg);
             } else {
-                arg
-            };
-
-            self.push_stack(coerced_arg);
+                self.push_stack(arg);
+            }
         }
 
         // Now add missing arguments
@@ -291,6 +297,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         method: Method<'gc>,
         signature: &[ResolvedParamConfig<'gc>],
         user_arguments: FunctionArgs<'_, 'gc>,
+        this: Value<'gc>,
         callee: Option<FunctionObject<'gc>>,
     ) -> ArrayObject<'gc> {
         let all_arguments = self.collect_all_arguments(signature, user_arguments);
@@ -318,13 +325,19 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             .flags
             .contains(AbcMethodFlags::NEED_ARGUMENTS)
         {
-            let string_callee = istr!(self, "callee");
-            let callee = callee
-                .expect("Should have a callee if the method is NEED_ARGUMENTS")
-                .into();
-
-            args_object.set_dynamic_property(string_callee, callee, self.gc());
-            args_object.set_local_property_is_enumerable(self.gc(), string_callee, false);
+            if let Some(callee) = callee {
+                let string_callee = istr!(self, "callee");
+                args_object.set_dynamic_property(string_callee, callee.into(), self.gc());
+                args_object.set_local_property_is_enumerable(self.gc(), string_callee, false);
+            } else {
+                let callee = BoundMethod::from_method(
+                    method,
+                    self.outer,
+                    Some(this),
+                    self.bound_superclass_object,
+                );
+                args_object.set_callee(callee, self.gc());
+            }
         }
 
         args_object
@@ -346,15 +359,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         callee: Option<FunctionObject<'gc>>,
         caller_dxns: Option<AvmString<'gc>>,
     ) -> Result<(), Error<'gc>> {
-        let body = method
-            .body()
-            .expect("Cannot execute non-native method without body");
+        let num_locals = method.num_locals();
 
-        let num_locals = body.num_locals as usize;
-
-        if let Some(bound_class) = method.bound_class() {
-            assert!(this.is_of_type(bound_class));
-        }
+        debug_assert!(
+            method
+                .bound_class()
+                .is_none_or(|bound_class| this.is_of_type(bound_class))
+        );
 
         self.outer = outer;
         self.caller_domain = Some(outer.domain());
@@ -378,7 +389,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // Handle variadic arguments
         if method.is_variadic() {
-            let args_object = self.create_varargs_object(method, signature, user_arguments, callee);
+            let args_object =
+                self.create_varargs_object(method, signature, user_arguments, this, callee);
 
             self.push_stack(args_object);
         }
@@ -608,17 +620,31 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
+        self.run_actions_from::<false>(method, 0)
+    }
+
+    /// Runs a method, starting with the given instruction. `IS_WATCHED` tells whether to find out
+    /// if its result can be kept, see `avm2::memo`.
+    fn run_actions_from<const IS_WATCHED: bool>(
+        &mut self,
+        method: Method<'gc>,
+        mut ip: usize,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         // The method must be verified at this point
 
         let verified_info = method.get_verified_info();
-        let opcodes = verified_info.parsed_code.as_slice();
+        let opcodes = &*verified_info.parsed_code;
 
         self.timeout_check()?;
 
-        let mut ip = 0;
-
         loop {
             let op = &opcodes[ip];
+
+            if IS_WATCHED && !self.watch_op(ip, op)? {
+                // There's no point in watching any further
+                return self.run_actions_from::<false>(method, ip);
+            }
+
             ip += 1;
 
             let result = match op {
@@ -706,58 +732,133 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::ApplyType { num_types } => self.op_apply_type(*num_types),
                 Op::NewArray { num_args } => self.op_new_array(*num_args),
                 Op::CoerceA => Ok(()),
-                Op::CoerceB => self.op_coerce_b(),
-                Op::CoerceD => self.op_coerce_d(),
+                Op::CoerceB => self
+                    .op_coerce_b()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::CoerceD => self
+                    .op_coerce_d()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::CoerceDSwapPop => self.op_coerce_d_swap_pop(),
-                Op::CoerceI => self.op_coerce_i(),
+                Op::CoerceI => self
+                    .op_coerce_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::CoerceISwapPop => self.op_coerce_i_swap_pop(),
                 Op::CoerceO => self.op_coerce_o(),
                 Op::CoerceS => self.op_coerce_s(),
-                Op::CoerceU => self.op_coerce_u(),
+                Op::CoerceU => self
+                    .op_coerce_u()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
                 Op::ConvertO => self.op_convert_o(),
                 Op::ConvertS => self.op_convert_s(),
-                Op::Add { .. } => self.op_add(),
-                Op::AddI => self.op_add_i(),
-                Op::BitAnd => self.op_bitand(),
-                Op::BitNot => self.op_bitnot(),
-                Op::BitOr => self.op_bitor(),
-                Op::BitXor => self.op_bitxor(),
+                Op::Add { .. } => self
+                    .op_add()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::AddI => self
+                    .op_add_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::BitAnd => self
+                    .op_bitand()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::BitNot => self
+                    .op_bitnot()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::BitOr => self
+                    .op_bitor()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::BitXor => self
+                    .op_bitxor()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::DecLocal { index } => self.op_declocal(*index),
                 Op::DecLocalI { index } => self.op_declocal_i(*index),
-                Op::Decrement => self.op_decrement(),
-                Op::DecrementI => self.op_decrement_i(),
-                Op::Divide => self.op_divide(),
+                Op::Decrement => self
+                    .op_decrement()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::DecrementI => self
+                    .op_decrement_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::Divide => self
+                    .op_divide()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::IncLocal { index } => self.op_inclocal(*index),
                 Op::IncLocalI { index } => self.op_inclocal_i(*index),
-                Op::Increment => self.op_increment(),
-                Op::IncrementI => self.op_increment_i(),
-                Op::LShift => self.op_lshift(),
-                Op::Modulo => self.op_modulo(),
-                Op::Multiply => self.op_multiply(),
-                Op::MultiplyI => self.op_multiply_i(),
-                Op::Negate => self.op_negate(),
-                Op::NegateI => self.op_negate_i(),
-                Op::RShift => self.op_rshift(),
-                Op::Subtract { .. } => self.op_subtract(),
-                Op::SubtractI => self.op_subtract_i(),
+                Op::Increment => self
+                    .op_increment()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::IncrementI => self
+                    .op_increment_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::LShift => self
+                    .op_lshift()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::Modulo => self
+                    .op_modulo()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::Multiply => self
+                    .op_multiply()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::MultiplyI => self
+                    .op_multiply_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::Negate => self
+                    .op_negate()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::NegateI => self
+                    .op_negate_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::RShift => self
+                    .op_rshift()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::Subtract { .. } => self
+                    .op_subtract()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::SubtractI => self
+                    .op_subtract_i()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::Swap => self.op_swap(),
-                Op::URShift => self.op_urshift(),
-                Op::StrictEquals => self.op_strict_equals(),
-                Op::Equals => self.op_equals(),
-                Op::GreaterEquals => self.op_greater_equals(),
-                Op::GreaterThan => self.op_greater_than(),
-                Op::LessEquals => self.op_less_equals(),
-                Op::LessThan => self.op_less_than(),
+                Op::URShift => self
+                    .op_urshift()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
+                Op::StrictEquals => self
+                    .op_strict_equals()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::Equals => self
+                    .op_equals()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::GreaterEquals => self
+                    .op_greater_equals()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::GreaterThan => self
+                    .op_greater_than()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::LessEquals => self
+                    .op_less_equals()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::LessThan => self
+                    .op_less_than()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
                 Op::Nop => Ok(()),
-                Op::Not => self.op_not(),
+                Op::Not => self
+                    .op_not()
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
                 Op::HasNext => self.op_has_next(),
                 Op::HasNext2 {
                     object_register,
                     index_register,
-                } => self.op_has_next_2(*object_register, *index_register),
+                } => self
+                    .op_has_next_2(*object_register, *index_register)
+                    .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip)),
+                Op::HasNext2Where { search } => {
+                    if !IS_WATCHED {
+                        self.skip_elements(*search);
+                    }
+                    self.op_has_next_2(search.object_register, search.index_register)
+                        .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip))
+                }
                 Op::NextName => self.op_next_name(),
-                Op::NextValue => self.op_next_value(),
+                Op::NextValue => self
+                    .op_next_value()
+                    .map(|v| self.put::<IS_WATCHED>(v, opcodes, &mut ip)),
                 Op::IsType { class } => self.op_is_type(*class),
                 Op::IsTypeLate => self.op_is_type_late(),
                 Op::AsType { class } => self.op_as_type(*class),
@@ -851,10 +952,63 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 }
             };
 
+            if IS_WATCHED {
+                match &result {
+                    Ok(()) => self.watch_op_result(op),
+                    Err(_) => self.end_watch("causes an error")?,
+                }
+            }
+
             if let Err(error) = result {
                 ip = self.handle_err(method, ip, error)?;
             }
         }
+    }
+
+    /// Pushes the result of an instruction onto the operand stack, unless all that the next one does
+    /// is to move it from there into a register. Then it's put into that right away.
+    ///
+    /// Besides that this leaves out an instruction, processors also take long to read something
+    /// from memory that has just been written in several parts.
+    #[inline(always)]
+    fn put<const IS_WATCHED: bool>(
+        &mut self,
+        value: Value<'gc>,
+        opcodes: &[Op<'gc>],
+        ip: &mut usize,
+    ) {
+        if !IS_WATCHED && let Op::SetLocal { index } = opcodes[*ip] {
+            self.set_local_register(index, value);
+            *ip += 1;
+        } else {
+            self.push_stack(value);
+        }
+    }
+
+    /// Like `put`, but also takes care of the next instruction if it branches.
+    #[inline(always)]
+    fn put_condition<const IS_WATCHED: bool>(
+        &mut self,
+        condition: bool,
+        opcodes: &[Op<'gc>],
+        ip: &mut usize,
+    ) -> Result<(), Error<'gc>> {
+        let (offset, expected) = match opcodes[*ip] {
+            Op::IfTrue { offset } if !IS_WATCHED => (offset, true),
+            Op::IfFalse { offset } if !IS_WATCHED => (offset, false),
+            _ => {
+                self.put::<IS_WATCHED>(condition.into(), opcodes, ip);
+                return Ok(());
+            }
+        };
+
+        self.timeout_check()?;
+        *ip = if condition == expected {
+            offset
+        } else {
+            *ip + 1
+        };
+        Ok(())
     }
 
     /// If a local exception handler exists for the error, use it to handle
@@ -892,8 +1046,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     }
 
                     // Reset stack pointer to the first stack entry.
-                    let body = method.body().expect("non-native method should have a body");
-                    self.stack.set_stack_pointer(body.num_locals as usize);
+                    self.stack.set_stack_pointer(method.num_locals());
 
                     self.push_stack(error);
                     self.clear_scope();
@@ -909,6 +1062,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
         *self.context.actions_since_timeout_check += 1;
         if *self.context.actions_since_timeout_check >= 10000 {
+            self.context.avm2.earlier_actions += *self.context.actions_since_timeout_check as u64;
             *self.context.actions_since_timeout_check = 0;
             if self.context.update_start.elapsed() >= self.context.max_execution_duration {
                 return Err(
@@ -1168,7 +1322,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn return_value(&mut self, return_type: Option<Class<'gc>>) -> Result<Value<'gc>, Error<'gc>> {
         let return_value = self.pop_stack();
 
-        if let Some(return_type) = return_type {
+        if let Some(return_type) = return_type
+            && !return_value.has_type_exactly(return_type)
+        {
             return_value.coerce_to_type(self, return_type)
         } else {
             Ok(return_value)
@@ -1543,7 +1699,8 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             // Catch objects don't have prototypes, and we can give it the
             // Class's vtable because the only trait on the vtable is a single
             // const-slot.
-            ScriptObject::custom_object(self.gc(), *catch_class, None, catch_class.vtable())
+            let vtable = catch_class.vtable(self.context);
+            ScriptObject::custom_object(self.gc(), *catch_class, None, vtable)
         } else {
             // for `finally` scopes, FP just creates a normal object.
             ScriptObject::new_object(self.context)
@@ -1658,8 +1815,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_get_slot(&mut self, index: usize) -> Result<(), Error<'gc>> {
         let stack_top = self.stack.stack_top();
 
-        let object = stack_top
-            .get()
+        let object = self
+            .stack
+            .peek(0)
             .null_check(self, None)?
             .as_object()
             .expect("Cannot get_slot on primitive");
@@ -1786,7 +1944,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             self.gc(),
             activation_class,
             None,
-            activation_class.vtable(),
+            activation_class.vtable(self.context),
         );
 
         self.push_stack(instance);
@@ -1796,6 +1954,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
     fn op_new_object(&mut self, num_args: u32) -> Result<(), Error<'gc>> {
         let object = ScriptObject::new_object(self.context);
+        if num_args > 0 {
+            object
+                .base()
+                .values_mut(self.gc())
+                .reserve(num_args as usize);
+        }
 
         for _ in 0..num_args {
             let value = self.pop_stack();
@@ -1889,20 +2053,16 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_coerce_b(&mut self) -> Result<(), Error<'gc>> {
+    fn op_coerce_b(&mut self) -> Result<bool, Error<'gc>> {
         let value = self.pop_stack().coerce_to_boolean();
 
-        self.push_stack(value);
-
-        Ok(())
+        Ok(value)
     }
 
-    fn op_coerce_d(&mut self) -> Result<(), Error<'gc>> {
+    fn op_coerce_d(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_number(self)?;
 
-        self.push_stack(value);
-
-        Ok(())
+        Ok(value.into())
     }
 
     fn op_coerce_d_swap_pop(&mut self) -> Result<(), Error<'gc>> {
@@ -1914,12 +2074,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_coerce_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_coerce_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value);
-
-        Ok(())
+        Ok(value.into())
     }
 
     fn op_coerce_i_swap_pop(&mut self) -> Result<(), Error<'gc>> {
@@ -1958,12 +2116,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_coerce_u(&mut self) -> Result<(), Error<'gc>> {
+    fn op_coerce_u(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_u32(self)?;
 
-        self.push_stack(value);
-
-        Ok(())
+        Ok(value.into())
     }
 
     fn op_coerce_u_swap_pop(&mut self) -> Result<(), Error<'gc>> {
@@ -2006,7 +2162,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_add(&mut self) -> Result<(), Error<'gc>> {
+    fn op_add(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2064,12 +2220,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             }
         };
 
-        self.push_stack(sum_value);
-
-        Ok(())
+        Ok(sum_value.into())
     }
 
-    fn op_add_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_add_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2083,44 +2237,34 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             }
         };
 
-        self.push_stack(sum_value);
-
-        Ok(())
+        Ok(sum_value.into())
     }
 
-    fn op_bitand(&mut self) -> Result<(), Error<'gc>> {
+    fn op_bitand(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_i32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1 & value2);
-
-        Ok(())
+        Ok((value1 & value2).into())
     }
 
-    fn op_bitnot(&mut self) -> Result<(), Error<'gc>> {
+    fn op_bitnot(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(!value1);
-
-        Ok(())
+        Ok((!value1).into())
     }
 
-    fn op_bitor(&mut self) -> Result<(), Error<'gc>> {
+    fn op_bitor(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_i32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1 | value2);
-
-        Ok(())
+        Ok((value1 | value2).into())
     }
 
-    fn op_bitxor(&mut self) -> Result<(), Error<'gc>> {
+    fn op_bitxor(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_i32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1 ^ value2);
-
-        Ok(())
+        Ok((value1 ^ value2).into())
     }
 
     fn op_declocal(&mut self, index: u32) -> Result<(), Error<'gc>> {
@@ -2139,31 +2283,25 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_decrement(&mut self) -> Result<(), Error<'gc>> {
+    fn op_decrement(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_number(self)?;
         let result = Value::from(value - 1.0);
 
-        self.push_stack(result.try_promote_number());
-
-        Ok(())
+        Ok(result.try_promote_number().into())
     }
 
-    fn op_decrement_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_decrement_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value.wrapping_sub(1));
-
-        Ok(())
+        Ok(value.wrapping_sub(1).into())
     }
 
-    fn op_divide(&mut self) -> Result<(), Error<'gc>> {
+    fn op_divide(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_number(self)?;
         let value1 = self.pop_stack().coerce_to_number(self)?;
         let result = Value::from(value1 / value2);
 
-        self.push_stack(result.try_promote_number());
-
-        Ok(())
+        Ok(result.try_promote_number().into())
     }
 
     fn op_inclocal(&mut self, index: u32) -> Result<(), Error<'gc>> {
@@ -2182,42 +2320,34 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_increment(&mut self) -> Result<(), Error<'gc>> {
+    fn op_increment(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_number(self)?;
         let result = Value::from(value + 1.0);
 
-        self.push_stack(result.try_promote_number());
-
-        Ok(())
+        Ok(result.try_promote_number().into())
     }
 
-    fn op_increment_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_increment_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value.wrapping_add(1));
-
-        Ok(())
+        Ok(value.wrapping_add(1).into())
     }
 
-    fn op_lshift(&mut self) -> Result<(), Error<'gc>> {
+    fn op_lshift(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_u32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1 << (value2 & 0x1F));
-
-        Ok(())
+        Ok((value1 << (value2 & 0x1F)).into())
     }
 
-    fn op_modulo(&mut self) -> Result<(), Error<'gc>> {
+    fn op_modulo(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_number(self)?;
         let value1 = self.pop_stack().coerce_to_number(self)?;
 
-        self.push_stack(value1 % value2);
-
-        Ok(())
+        Ok((value1 % value2).into())
     }
 
-    fn op_multiply(&mut self) -> Result<(), Error<'gc>> {
+    fn op_multiply(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2228,51 +2358,41 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if let (Value::Integer(n1), Value::Integer(n2)) = (value1, value2)
             && let Some(result) = n1.checked_mul(n2)
         {
-            self.push_stack(result);
-            return Ok(());
+            return Ok(result.into());
         }
         let value2 = value2.coerce_to_number(self)?;
         let value1 = value1.coerce_to_number(self)?;
-        self.push_stack(value1 * value2);
 
-        Ok(())
+        Ok((value1 * value2).into())
     }
 
-    fn op_multiply_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_multiply_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_i32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1.wrapping_mul(value2));
-
-        Ok(())
+        Ok(value1.wrapping_mul(value2).into())
     }
 
-    fn op_negate(&mut self) -> Result<(), Error<'gc>> {
+    fn op_negate(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value1 = self.pop_stack().coerce_to_number(self)?;
 
-        self.push_stack(-value1);
-
-        Ok(())
+        Ok((-value1).into())
     }
 
-    fn op_negate_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_negate_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1.wrapping_neg());
-
-        Ok(())
+        Ok(value1.wrapping_neg().into())
     }
 
-    fn op_rshift(&mut self) -> Result<(), Error<'gc>> {
+    fn op_rshift(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_u32(self)?;
         let value1 = self.pop_stack().coerce_to_i32(self)?;
 
-        self.push_stack(value1 >> (value2 & 0x1F));
-
-        Ok(())
+        Ok((value1 >> (value2 & 0x1F)).into())
     }
 
-    fn op_subtract(&mut self) -> Result<(), Error<'gc>> {
+    fn op_subtract(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2294,12 +2414,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             }
         };
 
-        self.push_stack(sub_value);
-
-        Ok(())
+        Ok(sub_value.into())
     }
 
-    fn op_subtract_i(&mut self) -> Result<(), Error<'gc>> {
+    fn op_subtract_i(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
@@ -2313,9 +2431,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             }
         };
 
-        self.push_stack(sum_value);
-
-        Ok(())
+        Ok(sum_value.into())
     }
 
     fn op_swap(&mut self) -> Result<(), Error<'gc>> {
@@ -2328,13 +2444,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_urshift(&mut self) -> Result<(), Error<'gc>> {
+    fn op_urshift(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let value2 = self.pop_stack().coerce_to_u32(self)?;
         let value1 = self.pop_stack().coerce_to_u32(self)?;
 
-        self.push_stack(value1 >> (value2 & 0x1F));
-
-        Ok(())
+        Ok((value1 >> (value2 & 0x1F)).into())
     }
 
     fn check_if_true(&mut self) -> bool {
@@ -2343,75 +2457,73 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         value.coerce_to_boolean()
     }
 
-    fn op_strict_equals(&mut self) -> Result<(), Error<'gc>> {
+    fn op_strict_equals(&mut self) -> Result<bool, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
-        self.push_stack(value1.strict_eq(&value2));
-
-        Ok(())
+        Ok(value1.strict_eq(&value2))
     }
 
-    fn op_equals(&mut self) -> Result<(), Error<'gc>> {
-        let value2 = self.pop_stack();
-        let value1 = self.pop_stack();
-
-        let result = value1.abstract_eq(&value2, self)?;
-
-        self.push_stack(result);
-
-        Ok(())
-    }
-
-    fn op_greater_equals(&mut self) -> Result<(), Error<'gc>> {
+    fn op_equals(&mut self) -> Result<bool, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = !value1.abstract_lt(&value2, self)?.unwrap_or(true);
-
-        self.push_stack(result);
-
-        Ok(())
+        match (value1, value2) {
+            (Value::Integer(a), Value::Integer(b)) => Ok(a == b),
+            (Value::Number(a), Value::Number(b)) => Ok(a == b),
+            _ => value1.abstract_eq(&value2, self),
+        }
     }
 
-    fn op_greater_than(&mut self) -> Result<(), Error<'gc>> {
+    /// Does the same as `Value::abstract_lt`, but doesn't call anything for numbers of the same type.
+    #[inline(always)]
+    fn is_less(&mut self, a: Value<'gc>, b: Value<'gc>) -> Result<Option<bool>, Error<'gc>> {
+        match (a, b) {
+            (Value::Integer(a), Value::Integer(b)) => Ok(Some(a < b)),
+            (Value::Number(a), Value::Number(b)) => Ok(a.partial_cmp(&b).map(|o| o.is_lt())),
+            _ => a.abstract_lt(&b, self),
+        }
+    }
+
+    fn op_greater_equals(&mut self) -> Result<bool, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = value2.abstract_lt(&value1, self)?.unwrap_or(false);
+        let result = !self.is_less(value1, value2)?.unwrap_or(true);
 
-        self.push_stack(result);
-
-        Ok(())
+        Ok(result)
     }
 
-    fn op_less_equals(&mut self) -> Result<(), Error<'gc>> {
+    fn op_greater_than(&mut self) -> Result<bool, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = !value2.abstract_lt(&value1, self)?.unwrap_or(true);
+        let result = self.is_less(value2, value1)?.unwrap_or(false);
 
-        self.push_stack(result);
-
-        Ok(())
+        Ok(result)
     }
 
-    fn op_less_than(&mut self) -> Result<(), Error<'gc>> {
+    fn op_less_equals(&mut self) -> Result<bool, Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = value1.abstract_lt(&value2, self)?.unwrap_or(false);
+        let result = !self.is_less(value2, value1)?.unwrap_or(true);
 
-        self.push_stack(result);
-
-        Ok(())
+        Ok(result)
     }
 
-    fn op_not(&mut self) -> Result<(), Error<'gc>> {
+    fn op_less_than(&mut self) -> Result<bool, Error<'gc>> {
+        let value2 = self.pop_stack();
+        let value1 = self.pop_stack();
+
+        let result = self.is_less(value1, value2)?.unwrap_or(false);
+
+        Ok(result)
+    }
+
+    fn op_not(&mut self) -> Result<bool, Error<'gc>> {
         let value = self.pop_stack().coerce_to_boolean();
 
-        self.push_stack(!value);
-
-        Ok(())
+        Ok(!value)
     }
 
     fn op_has_next(&mut self) -> Result<(), Error<'gc>> {
@@ -2444,13 +2556,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         &mut self,
         object_register: u32,
         index_register: u32,
-    ) -> Result<(), Error<'gc>> {
+    ) -> Result<bool, Error<'gc>> {
         let cur_index = self.local_register(index_register).coerce_to_i32(self)?;
 
         if cur_index < 0 {
-            self.push_stack(false);
-
-            return Ok(());
+            return Ok(false);
         }
 
         let mut cur_index = cur_index as u32;
@@ -2487,11 +2597,34 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             result_value = Value::Null;
         }
 
-        self.push_stack(cur_index != 0);
         self.set_local_register(index_register, cur_index);
         self.set_local_register(object_register, result_value);
 
-        Ok(())
+        Ok(cur_index != 0)
+    }
+
+    /// Moves on past the elements of a list that a loop does nothing with. This leaves the
+    /// registers as if the loop had gone through each of them.
+    #[inline(never)]
+    fn skip_elements(&mut self, search: Gc<'gc, Search<'gc>>) {
+        let list = self.local_register(search.object_register);
+        let index = self.local_register(search.index_register);
+        let (Value::Object(list), Value::Integer(index)) = (list, index) else {
+            return;
+        };
+        let Ok(start) = usize::try_from(index) else {
+            return;
+        };
+        let wanted = match search.wanted {
+            Wanted::Local(register) => self.local_register(register),
+            Wanted::Constant(value) => value,
+        };
+
+        let skipped = Search::count_skipped(search, list, start, wanted, self.gc());
+        if let Some((count, last)) = skipped {
+            self.set_local_register(search.element_register, last);
+            self.set_local_register(search.index_register, (start + count) as u32);
+        }
     }
 
     fn op_next_name(&mut self) -> Result<(), Error<'gc>> {
@@ -2517,14 +2650,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_next_value(&mut self) -> Result<(), Error<'gc>> {
+    fn op_next_value(&mut self) -> Result<Value<'gc>, Error<'gc>> {
         let cur_index = self.pop_stack().coerce_to_i32(self)?;
         let value = self.pop_stack();
 
         if cur_index <= 0 {
-            self.push_stack(Value::Undefined);
-
-            return Ok(());
+            return Ok(Value::Undefined);
         }
 
         let object = match value.null_check(self, None)? {
@@ -2534,10 +2665,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 .expect("Primitives always have a prototype"),
         };
 
-        let value = object.get_enumerant_value(cur_index as u32, self)?;
-        self.push_stack(value);
-
-        Ok(())
+        object.get_enumerant_value(cur_index as u32, self)
     }
 
     fn op_is_type(&mut self, class: Class<'gc>) -> Result<(), Error<'gc>> {
@@ -2721,10 +2849,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
     /// Implements `Op::Coerce`
     fn op_coerce(&mut self, class: Class<'gc>) -> Result<(), Error<'gc>> {
-        let val = self.pop_stack();
-        let x = val.coerce_to_type(self, class)?;
-
-        self.push_stack(x);
+        let val = self.stack.peek(0);
+        if !val.has_type_exactly(class) {
+            let x = val.coerce_to_type(self, class)?;
+            self.stack.stack_top().set(x);
+        }
         Ok(())
     }
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 pub struct PlayerOptions {
     max_execution_duration: Option<Duration>,
     viewport_dimensions: Option<ViewportDimensions>,
+    side_width: f64,
     with_renderer: Option<RenderOptions>,
     with_audio: bool,
     with_video: bool,
@@ -97,6 +98,10 @@ impl PlayerOptions {
                 height: movie.height().to_pixels() as u32,
                 scale_factor: 1.0,
             })
+    }
+
+    pub fn side_width(&self) -> f64 {
+        self.side_width
     }
 
     pub fn create_renderer(

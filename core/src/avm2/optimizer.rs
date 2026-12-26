@@ -3,6 +3,7 @@ mod dce;
 mod dse;
 mod nop_remover;
 mod peephole;
+mod searches;
 mod type_aware;
 
 use crate::avm2::activation::Activation;
@@ -11,8 +12,8 @@ use crate::avm2::method::{Method, ResolvedParamConfig};
 use crate::avm2::op::Op;
 use crate::avm2::verify::Exception;
 
+use fnv::FnvHashSet;
 use std::cell::Cell;
-use std::collections::HashSet;
 
 /// Run all the optimizer passes on the given code. This method should be
 /// run regardless of whether or not the "disable AVM2 optimizer" player option
@@ -24,7 +25,7 @@ pub fn optimize<'gc>(
     code: &mut Vec<Op<'gc>>,
     method_exceptions: &mut [Exception<'gc>],
     resolved_parameters: &[ResolvedParamConfig<'gc>],
-    mut jump_targets: HashSet<usize>,
+    mut jump_targets: FnvHashSet<usize>,
 ) -> Result<(), Error<'gc>> {
     let code_slice = Cell::from_mut(code.as_mut_slice());
     let code_slice = code_slice.as_slice_of_cells();
@@ -46,6 +47,7 @@ pub fn optimize<'gc>(
     )?;
 
     peephole::push_scope_removal_peephole(code_slice);
+    peephole::swap_removal_peephole(code_slice, &jump_targets);
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
     dse::eliminate_dead_stores(
@@ -61,7 +63,16 @@ pub fn optimize<'gc>(
 
     dce::eliminate_dead_code(code_slice, &jump_targets);
 
+    // There can be fewer jumps now, so more of the ops belong together
+    type_aware::recalculate_jump_targets(code_slice, method_exceptions, &mut jump_targets);
+    peephole::postprocess_peephole(code_slice, &jump_targets);
+    dce::eliminate_dead_code(code_slice, &jump_targets);
+
     nop_remover::remove_nops(code, method_exceptions);
+
+    if activation.avm2().optimizer_settings().early_binding_enabled {
+        searches::find_searches(activation.gc(), code);
+    }
 
     Ok(())
 }

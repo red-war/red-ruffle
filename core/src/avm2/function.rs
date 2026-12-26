@@ -82,6 +82,11 @@ impl<'gc> BoundMethod<'gc> {
         )
     }
 
+    /// The object that the method is always called on, if there is one.
+    pub fn bound_receiver(&self) -> Option<Value<'gc>> {
+        self.bound_receiver
+    }
+
     pub fn as_method(&self) -> Method<'gc> {
         self.method
     }
@@ -231,6 +236,9 @@ impl DoubleEndedIterator for FunctionArgsIter<'_, '_> {
 ///
 /// It is the caller's responsibility to ensure that the `receiver` passed
 /// to this method is not Value::Null or Value::Undefined.
+///
+/// The `callee` is what the method can get as `arguments.callee`. Without one, it's a new function
+/// object for the same method and receiver.
 pub fn exec<'gc>(
     method: Method<'gc>,
     scope: ScopeChain<'gc>,
@@ -305,14 +313,23 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let result = native_method(&mut activation, receiver, args);
+            let result = match activation.watch_native(*native_method, receiver, args) {
+                Ok(creates_object) => {
+                    let result = native_method(&mut activation, receiver, args);
+                    if creates_object && let Ok(Value::Object(object)) = result {
+                        activation.note_creation(object);
+                    }
+                    result
+                }
+                Err(error) => Err(error),
+            };
 
             activation.cleanup();
 
             result
         }
         MethodKind::Bytecode { .. } => {
-            if method.body().is_none() {
+            if !method.has_body() {
                 return Err(make_error_1001(activation, method));
             }
 
@@ -357,7 +374,11 @@ pub fn exec<'gc>(
 
             activation.context.avm2.push_call(mc, method);
 
-            let result = activation.run_actions(method);
+            let result = if activation.context.avm2.memos.concern(method) {
+                activation.run_memoized(method, scope, receiver, bound_superclass)
+            } else {
+                activation.run_actions(method)
+            };
 
             activation.cleanup();
 

@@ -497,10 +497,17 @@ impl NavigatorBackend for WebNavigatorBackend {
         receiver: Receiver<Vec<u8>>,
         sender: Sender<SocketAction>,
     ) {
-        let Some(proxy) = self
+        // A host of `*` stands for any server that isn't listed explicitly.
+        let Some(proxy_url) = self
             .socket_proxies
             .iter()
             .find(|x| x.host == host && x.port == port)
+            .or_else(|| self.socket_proxies.iter().find(|x| x.host == "*"))
+            .map(|x| {
+                x.proxy_url
+                    .replace("{host}", &host)
+                    .replace("{port}", &port.to_string())
+            })
         else {
             tracing::warn!("Missing WebSocket proxy for host {}, port {}", host, port);
             sender
@@ -509,9 +516,9 @@ impl NavigatorBackend for WebNavigatorBackend {
             return;
         };
 
-        tracing::info!("Connecting to {}", proxy.proxy_url);
+        tracing::info!("Connecting to {}", proxy_url);
 
-        let ws = match WebSocket::open(&proxy.proxy_url) {
+        let ws = match WebSocket::open(&proxy_url) {
             Ok(x) => x,
             Err(e) => {
                 tracing::error!("Failed to create WebSocket, reason {:?}", e);

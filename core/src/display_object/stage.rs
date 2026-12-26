@@ -15,6 +15,7 @@ use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectBase, TDispl
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::focus_tracker::FocusTracker;
 use crate::frame_lifecycle::broadcast_frame_entered;
+use crate::sides::{self, Sides};
 use crate::string::{FromWStr, WStr};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -99,6 +100,12 @@ pub struct StageData<'gc> {
     /// The bounds of the current viewport in twips, used for culling.
     view_bounds: Cell<Rectangle<Twips>>,
 
+    /// The height of an area at the bottom of the viewport that content doesn't know about.
+    footer_height: Cell<f64>,
+
+    /// The same for an area at each side, in pixels of the viewport.
+    side_width: Cell<f64>,
+
     /// The stage background.
     ///
     /// If the background color is not specified, it should be white.
@@ -180,6 +187,8 @@ impl<'gc> Stage<'gc> {
                 allow_fullscreen: Cell::new(true),
                 use_bitmap_downsampling: Cell::new(false),
                 view_bounds: Default::default(),
+                footer_height: Cell::new(0.0),
+                side_width: Cell::new(0.0),
                 window_mode: Default::default(),
                 show_menu: Cell::new(true),
                 stage_focus_rect: Cell::new(true),
@@ -465,6 +474,21 @@ impl<'gc> Stage<'gc> {
         self.0.view_bounds.get()
     }
 
+    /// Reserves some room at the bottom of the viewport, given in pixels of the stage. Content that
+    /// adapts to its size leaves this alone, and only what it has moved out of the way is seen there.
+    pub fn set_footer_height(self, context: &mut UpdateContext<'gc>, height: f64) {
+        self.0.footer_height.set(height);
+        self.build_matrices(context);
+    }
+
+    /// Reserves some room at both sides of the viewport, given in its pixels. This is for screens with
+    /// round corners, or with a hole for the camera. Content doesn't know about it, and stays between
+    /// the two.
+    pub fn set_side_width(self, context: &mut UpdateContext<'gc>, width: f64) {
+        self.0.side_width.set(width);
+        self.build_matrices(context);
+    }
+
     pub fn show_menu(self) -> bool {
         self.0.show_menu.get()
     }
@@ -492,12 +516,20 @@ impl<'gc> Stage<'gc> {
         let align = self.0.align.get();
         let prev_stage_size = self.0.stage_size.get();
         let viewport_size = context.renderer.viewport_dimensions();
+        let footer_height = if scale_mode == StageScaleMode::NoScale {
+            self.0.footer_height.get() * viewport_size.scale_factor
+        } else {
+            0.0
+        };
+        let side_width = self.0.side_width.get();
+        let viewport_width = viewport_size.width as f64 - 2.0 * side_width;
+        let viewport_height = viewport_size.height as f64 - footer_height;
 
         // Update stage size based on scale mode and DPI.
         let new_stage_size = if self.0.scale_mode.get() == StageScaleMode::NoScale {
             // Viewport size is adjusted for HiDPI.
-            let width = f64::from(viewport_size.width) / viewport_size.scale_factor;
-            let height = f64::from(viewport_size.height) / viewport_size.scale_factor;
+            let width = viewport_width / viewport_size.scale_factor;
+            let height = viewport_height / viewport_size.scale_factor;
             (width.round() as u32, height.round() as u32)
         } else {
             self.0.movie_size.get()
@@ -509,9 +541,6 @@ impl<'gc> Stage<'gc> {
         let (movie_width, movie_height) = self.0.movie_size.get();
         let movie_width = movie_width as f64;
         let movie_height = movie_height as f64;
-
-        let viewport_width = viewport_size.width as f64;
-        let viewport_height = viewport_size.height as f64;
 
         let movie_aspect = movie_width / movie_height;
         let viewport_aspect = viewport_width / viewport_height;
@@ -576,7 +605,7 @@ impl<'gc> Stage<'gc> {
             b: 0.0,
             c: 0.0,
             d: scale_y as f32,
-            tx: Twips::from_pixels(tx),
+            tx: Twips::from_pixels(side_width + tx),
             ty: Twips::from_pixels(ty),
         };
         self.0.letterbox_matrix.set(letterbox_matrix);
@@ -642,15 +671,38 @@ impl<'gc> Stage<'gc> {
             }
         }
 
+        if self.0.side_width.get() > 0.0 {
+            sides::begin(context, self.sides(context));
+        }
+
         self.render(context);
 
         self.focus_tracker().render_highlight(context);
+        sides::end(context);
 
         if self.should_letterbox() {
             self.draw_letterbox(context);
         }
 
         context.transform_stack.pop();
+    }
+
+    fn sides(self, context: &RenderContext<'_, 'gc>) -> Sides {
+        let ViewportDimensions { width, height, .. } = context.renderer.viewport_dimensions();
+        let picture = Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(width.into()),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(height.into()),
+        };
+        let side_width = Twips::from_pixels(self.0.side_width.get());
+        let matrix = self.0.viewport_matrix.get();
+        let stage = Rectangle {
+            x_min: picture.x_min + side_width,
+            x_max: picture.x_max - side_width,
+            ..matrix * self.view_bounds()
+        };
+        Sides::new(picture, stage, matrix.a)
     }
 
     /// Draw the stage's letterbox.
@@ -862,7 +914,9 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
-            child.enter_frame(context);
+            if !child.base().enter_frame_idle() {
+                child.enter_frame(context);
+            }
         }
 
         broadcast_frame_entered(context);
@@ -870,7 +924,9 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for child in self.iter_render_list() {
-            child.construct_frame(context);
+            if !child.base().construction_idle() {
+                child.construct_frame(context);
+            }
         }
     }
 

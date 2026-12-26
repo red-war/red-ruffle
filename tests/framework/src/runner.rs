@@ -147,6 +147,10 @@ impl TestRunner {
         test.options
             .default_fonts
             .apply(&mut player.lock().unwrap());
+        player
+            .lock()
+            .unwrap()
+            .set_side_width(test.options.player_options.side_width());
 
         let images = test.options.image_comparisons.clone();
 

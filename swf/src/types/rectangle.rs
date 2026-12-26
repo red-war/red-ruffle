@@ -145,6 +145,19 @@ impl<T: Coordinate> Rectangle<T> {
         }
     }
 
+    /// The area that both rectangles have in common, which is invalid if there is none.
+    #[must_use]
+    pub fn intersection(mut self, other: &Self) -> Self {
+        if !self.intersects(other) {
+            return Self::INVALID;
+        }
+        self.x_min = self.x_min.max(other.x_min);
+        self.x_max = self.x_max.min(other.x_max);
+        self.y_min = self.y_min.max(other.y_min);
+        self.y_max = self.y_max.min(other.y_max);
+        self
+    }
+
     #[must_use]
     pub fn intersects(&self, other: &Self) -> bool {
         self.is_valid()

@@ -4,9 +4,10 @@ use super::repr::AvmStringRepr;
 
 use core::fmt;
 use gc_arena::collect::Trace;
+use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use hashbrown::HashTable;
-use ruffle_wstr::WStr;
+use ruffle_wstr::{WStr, WString};
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -49,6 +50,45 @@ impl AvmAtom<'_> {
     }
 }
 
+/// How many characters a short string can have, and how many of these strings to remember.
+const MAX_SHORT_LEN: usize = 8;
+const SHORT_STRINGS: usize = 1024;
+
+/// What a short string consists of.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Characters {
+    units: [u64; 2],
+    len: usize,
+}
+
+impl Characters {
+    fn new(s: &WStr) -> Self {
+        let mut units = [0; 2];
+        for (i, unit) in s.iter().enumerate() {
+            units[i / 4] |= u64::from(unit) << (i % 4 * 16);
+        }
+        Self {
+            units,
+            len: s.len(),
+        }
+    }
+
+    /// The place to remember the string at.
+    fn slot(&self) -> usize {
+        let mixed = self.units[0] ^ self.units[1].rotate_left(32) ^ self.len as u64;
+        let hash = mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (hash >> (u64::BITS - SHORT_STRINGS.ilog2())) as usize
+    }
+}
+
+#[derive(Clone, Collect, Copy)]
+#[collect(no_drop)]
+struct ShortString<'gc> {
+    #[collect(require_static)]
+    characters: Characters,
+    string: AvmString<'gc>,
+}
+
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct AvmStringInterner<'gc> {
@@ -56,6 +96,10 @@ pub struct AvmStringInterner<'gc> {
 
     /// Strings used across both AVMs and in core code.
     pub(super) common: CommonStrings<'gc>,
+
+    /// The last short strings. Movies can split a lot of lines with the same few numbers in most of
+    /// them, and then have millions of parts at once.
+    short: Gc<'gc, Box<[Lock<Option<ShortString<'gc>>>]>>,
 }
 
 impl<'gc> AvmStringInterner<'gc> {
@@ -72,7 +116,12 @@ impl<'gc> AvmStringInterner<'gc> {
             },
         );
 
-        Self { interned, common }
+        let short = std::iter::repeat_n(Lock::new(None), SHORT_STRINGS).collect();
+        Self {
+            interned,
+            common,
+            short: Gc::new(mc, short),
+        }
     }
 
     /// The string returned by `f` should be interned, and equivalent to `s`.
@@ -116,6 +165,43 @@ impl<'gc> AvmStringInterner<'gc> {
         } else {
             AvmString::substring(mc, s, start_index, end_index)
         }
+    }
+
+    /// Like `substring`, but tends to return the same string again if it's short. This is meant for
+    /// when there can be a lot of them.
+    #[must_use]
+    pub(super) fn shared_substring(
+        &self,
+        mc: &Mutation<'gc>,
+        s: AvmString<'gc>,
+        start_index: usize,
+        end_index: usize,
+    ) -> AvmString<'gc> {
+        // Most of those with a single character always are the same
+        if (2..=MAX_SHORT_LEN).contains(&end_index.saturating_sub(start_index)) {
+            self.short_string(mc, &s[start_index..end_index])
+        } else {
+            self.substring(mc, s, start_index, end_index)
+        }
+    }
+
+    /// Returns a string with the same characters. It can't have more than `MAX_SHORT_LEN`.
+    #[must_use]
+    pub(super) fn short_string(&self, mc: &Mutation<'gc>, s: &WStr) -> AvmString<'gc> {
+        let characters = Characters::new(s);
+        let slot = characters.slot();
+        if let Some(short) = self.short[slot].get()
+            && short.characters == characters
+        {
+            return short.string;
+        }
+
+        // This isn't a dependent string, which would keep all of the other one in memory
+        let string = AvmString::new(mc, s.iter().collect::<WString>());
+        Gc::write(mc, self.short).as_deref()[slot]
+            .unlock()
+            .set(Some(ShortString { characters, string }));
+        string
     }
 }
 
@@ -251,6 +337,66 @@ unsafe impl<'gc, T> Collect<'gc> for WeakSet<'gc, T> {
                 cc.trace(weak);
             }
             keep
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avm_string::StringContext;
+
+    fn is_shared<'gc>(a: AvmString<'gc>, b: AvmString<'gc>) -> bool {
+        assert_eq!(a, b);
+        AvmString::ptr_eq(&a, &b)
+    }
+
+    #[test]
+    fn shares_short_strings() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            // The interner has to be borrowed for as long as anything else in the arena
+            let interner = Box::leak(Box::new(AvmStringInterner::new(mc)));
+            let context = StringContext::from_parts(mc, interner);
+            let new = |s: &str| AvmString::new_utf8(mc, s);
+            let part = |s: &str, range| context.shared_substring(new(s), range);
+
+            let line = new("12,345,,7,\u{4e00}\u{4e8c},12345678,123456789,12");
+            let parts: Vec<_> = line.split_dependent(&context, b',').collect();
+            let expected = [
+                "12",
+                "345",
+                "",
+                "7",
+                "\u{4e00}\u{4e8c}",
+                "12345678",
+                "123456789",
+                "12",
+            ];
+            assert_eq!(parts, expected.map(new));
+            assert!(is_shared(parts[0], parts[7]));
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.is_dependent() == (part.len() == 9))
+            );
+
+            // It makes no difference which string they are from, or how that is stored
+            assert!(is_shared(parts[1], part("12345", 2..5)));
+            assert!(is_shared(parts[4], part("\u{4e00}\u{4e8c}", 0..2)));
+            assert!(!is_shared(parts[6], part("123456789", 0..9)));
+            assert!(is_shared(
+                context.make_char(0x4e00),
+                context.make_char(0x4e00)
+            ));
+            assert_eq!(context.make_char(0xe9), new("\u{e9}"));
+
+            // Neither zeros nor the order of the characters get lost
+            let odd = [
+                "a\0", "\0a", "\0\0", "\0", "ab", "ba", "aaaabbbb", "bbbbaaaa",
+            ];
+            for s in odd.into_iter().chain(odd) {
+                assert_eq!(part(s, 0..s.len()), new(s));
+            }
         });
     }
 }

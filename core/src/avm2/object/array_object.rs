@@ -3,20 +3,25 @@
 use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
 use crate::avm2::error::Error;
+use crate::avm2::function::BoundMethod;
 use crate::avm2::index::ArrayIndex;
+use crate::avm2::memo::{Part, is_same};
 use crate::avm2::multiname::Multiname;
 use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{ClassObject, Object, TObject};
+use crate::avm2::object::{ClassObject, FunctionObject, Object, TObject};
 use crate::avm2::value::Value;
 use crate::context::UpdateContext;
 use crate::string::AvmString;
 use core::fmt;
 use gc_arena::barrier::unlock;
-use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::RefLock};
+use gc_arena::lock::{Lock, RefLock};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
+use ruffle_macros::istr;
 use std::cell::{Ref, RefMut};
 
 /// A class instance allocator that allocates array objects.
+#[inline(never)] // Has it have a single address, see `Activation::watch_construction`
 pub fn array_allocator<'gc>(
     class: ClassObject<'gc>,
     activation: &mut Activation<'_, 'gc>,
@@ -28,6 +33,7 @@ pub fn array_allocator<'gc>(
         ArrayObjectData {
             base,
             array: RefLock::new(ArrayStorage::new(0)),
+            callee: Lock::new(None),
         },
     ))
     .into())
@@ -59,6 +65,10 @@ pub struct ArrayObjectData<'gc> {
 
     /// Array-structured properties
     array: RefLock<ArrayStorage<'gc>>,
+
+    /// What to make the property `callee` of. Hardly any script uses it, but there can be a lot of
+    /// calls of methods that have `arguments`.
+    callee: Lock<Option<Gc<'gc, BoundMethod<'gc>>>>,
 }
 
 impl<'gc> ArrayObject<'gc> {
@@ -82,8 +92,27 @@ impl<'gc> ArrayObject<'gc> {
             ArrayObjectData {
                 base,
                 array: RefLock::new(array),
+                callee: Lock::new(None),
             },
         ))
+    }
+
+    /// Has the property `callee` stand for this method, bound to its receiver.
+    pub fn set_callee(self, callee: BoundMethod<'gc>, mc: &Mutation<'gc>) {
+        let callee = Some(Gc::new(mc, callee));
+        unlock!(Gc::write(mc, self.0), ArrayObjectData, callee).set(callee);
+    }
+
+    /// Has to be called before anything is done with properties that aren't elements.
+    pub fn make_callee(self, context: &mut UpdateContext<'gc>) {
+        let mc = context.gc();
+        let callee = unlock!(Gc::write(mc, self.0), ArrayObjectData, callee).take();
+        if let Some(callee) = callee {
+            let function = FunctionObject::from_bound_method(context, BoundMethod::clone(&callee));
+            let name = istr!(context, "callee");
+            self.set_dynamic_property(name, function.into(), mc);
+            self.set_local_property_is_enumerable(mc, name, false);
+        }
     }
 
     pub fn for_prototype(
@@ -102,6 +131,7 @@ impl<'gc> ArrayObject<'gc> {
             ArrayObjectData {
                 base,
                 array: RefLock::new(ArrayStorage::new(0)),
+                callee: Lock::new(None),
             },
         ))
         .into()
@@ -110,9 +140,15 @@ impl<'gc> ArrayObject<'gc> {
     pub fn set_element(self, mc: &Mutation<'gc>, index: ArrayIndex, value: Value<'gc>) {
         let index = index.as_usize();
 
-        unlock!(Gc::write(mc, self.0), ArrayObjectData, array)
-            .borrow_mut()
-            .set(index, value);
+        // Not even kept results have to know about it if nothing changes
+        if self.base().readers().is_some()
+            && let Some(old_value) = self.storage().get(index)
+            && is_same(old_value, value)
+        {
+            return;
+        }
+
+        self.storage_mut(mc).set(index, value);
     }
 
     pub fn storage(self) -> Ref<'gc, ArrayStorage<'gc>> {
@@ -120,6 +156,7 @@ impl<'gc> ArrayObject<'gc> {
     }
 
     pub fn storage_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, ArrayStorage<'gc>> {
+        self.base().note_change(Part::CONTENTS, mc);
         unlock!(Gc::write(mc, self.0), ArrayObjectData, array).borrow_mut()
     }
 }
@@ -142,6 +179,7 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
             return Ok(result);
         }
 
+        self.make_callee(activation.context);
         self.base().get_property_local(name, activation)
     }
 
@@ -178,6 +216,7 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
             return Ok(());
         }
 
+        self.make_callee(activation.context);
         self.base().set_property_local(name, value, activation)
     }
 
@@ -194,13 +233,12 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
         {
             let index = index.as_usize();
 
-            unlock!(Gc::write(mc, self.0), ArrayObjectData, array)
-                .borrow_mut()
-                .delete(index);
+            self.storage_mut(mc).delete(index);
 
             return Ok(true);
         }
 
+        self.make_callee(activation.context);
         Ok(self.base().delete_property_local(mc, name))
     }
 
@@ -215,6 +253,9 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
         }
 
         self.base().has_own_property(name)
+            || self.0.callee.get().is_some()
+                && name.valid_dynamic_name()
+                && name.local_name().is_some_and(|name| &name == b"callee")
     }
 
     fn get_next_enumerant(

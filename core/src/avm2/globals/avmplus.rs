@@ -152,8 +152,8 @@ fn describe_internal_body<'gc>(
         }
     }
 
-    let vtable = class_def.vtable();
-    let super_vtable = class_def.super_class().map(|c| c.vtable());
+    let vtable = class_def.vtable(context);
+    let super_vtable = class_def.super_class().map(|c| c.vtable(context));
 
     if flags.contains(DescribeTypeFlags::INCLUDE_INTERFACES) {
         for interface in class_def.all_interfaces() {
@@ -166,7 +166,7 @@ fn describe_internal_body<'gc>(
     // https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/TypeDescriber.cpp#L237
     let mut skip_ns: Vec<Namespace<'_>> = Vec::new();
     if let Some(super_vtable) = super_vtable {
-        for (_, ns, prop) in super_vtable.resolved_traits().iter() {
+        for (_, ns, prop) in super_vtable.resolved_traits() {
             if !ns.as_uri(&mut context.strings).is_empty()
                 && let Property::Method { .. } = prop
                 && !skip_ns
@@ -180,7 +180,7 @@ fn describe_internal_body<'gc>(
 
     // FIXME - avmplus iterates over their own hashtable, so the order in the final XML
     // is different
-    for (prop_name, ns, prop) in vtable.resolved_traits().iter() {
+    for (prop_name, ns, prop) in vtable.resolved_traits() {
         if !ns.is_public() {
             continue;
         }
@@ -204,7 +204,7 @@ fn describe_internal_body<'gc>(
                 if !flags.contains(DescribeTypeFlags::INCLUDE_VARIABLES) {
                     continue;
                 }
-                let prop_class_name = vtable.slot_class_name(&mut context.strings, *slot_id);
+                let prop_class_name = vtable.slot_class_name(&mut context.strings, slot_id);
 
                 let access = match prop {
                     Property::ConstSlot { .. } => istr!(context, "readonly"),
@@ -226,7 +226,7 @@ fn describe_internal_body<'gc>(
 
                 if flags.contains(DescribeTypeFlags::INCLUDE_METADATA) {
                     let metadata_object = ArrayObject::empty(context);
-                    if let Some(metadata) = vtable.get_metadata_for_slot(*slot_id) {
+                    if let Some(metadata) = vtable.get_metadata_for_slot(slot_id) {
                         write_metadata(metadata_object, metadata, context);
                     }
                     variable.set_dynamic_property(
@@ -244,18 +244,18 @@ fn describe_internal_body<'gc>(
                 }
 
                 let method = vtable
-                    .get_method(*disp_id)
+                    .get_method(disp_id)
                     .unwrap_or_else(|| panic!("Missing method for id {disp_id:?}"));
                 let declared_by = method
                     .bound_class()
                     .expect("Method on vtable is classbound");
 
                 // Don't include methods that also exist in any interface
-                if declared_by
-                    .all_interfaces()
-                    .iter()
-                    .any(|interface| interface.vtable().has_trait(&Multiname::new(ns, prop_name)))
-                {
+                if declared_by.all_interfaces().iter().any(|interface| {
+                    interface
+                        .vtable(context)
+                        .has_trait(&Multiname::new(ns, prop_name))
+                }) {
                     continue;
                 }
 
@@ -296,7 +296,7 @@ fn describe_internal_body<'gc>(
 
                 if flags.contains(DescribeTypeFlags::INCLUDE_METADATA) {
                     let metadata_object = ArrayObject::empty(context);
-                    if let Some(metadata) = vtable.get_metadata_for_disp(*disp_id) {
+                    if let Some(metadata) = vtable.get_metadata_for_disp(disp_id) {
                         write_metadata(metadata_object, metadata, context);
                     }
                     method_obj.set_dynamic_property(
@@ -322,7 +322,7 @@ fn describe_internal_body<'gc>(
                 // For setters, obtain the type by looking at the setter's first parameter.
                 let (method_type, defining_class) = if let Some(get) = get {
                     let get_method = vtable
-                        .get_method(*get)
+                        .get_method(get)
                         .unwrap_or_else(|| panic!("Missing 'get' method for id {get:?}"));
                     let bound_class = get_method
                         .bound_class()
@@ -331,7 +331,7 @@ fn describe_internal_body<'gc>(
                     (get_method.return_type(), bound_class)
                 } else if let Some(set) = set {
                     let set_method = vtable
-                        .get_method(*set)
+                        .get_method(set)
                         .unwrap_or_else(|| panic!("Missing 'set' method for id {set:?}"));
                     let bound_class = set_method
                         .bound_class()
@@ -343,11 +343,11 @@ fn describe_internal_body<'gc>(
                 };
 
                 // Don't include virtual properties that also exist in any interface
-                if defining_class
-                    .all_interfaces()
-                    .iter()
-                    .any(|interface| interface.vtable().has_trait(&Multiname::new(ns, prop_name)))
-                {
+                if defining_class.all_interfaces().iter().any(|interface| {
+                    interface
+                        .vtable(context)
+                        .has_trait(&Multiname::new(ns, prop_name))
+                }) {
                     continue;
                 }
 
@@ -373,13 +373,13 @@ fn describe_internal_body<'gc>(
                 let metadata_object = ArrayObject::empty(context);
 
                 if let Some(get_disp_id) = get
-                    && let Some(metadata) = vtable.get_metadata_for_disp(*get_disp_id)
+                    && let Some(metadata) = vtable.get_metadata_for_disp(get_disp_id)
                 {
                     write_metadata(metadata_object, metadata, context);
                 }
 
                 if let Some(set_disp_id) = set
-                    && let Some(metadata) = vtable.get_metadata_for_disp(*set_disp_id)
+                    && let Some(metadata) = vtable.get_metadata_for_disp(set_disp_id)
                 {
                     write_metadata(metadata_object, metadata, context);
                 }

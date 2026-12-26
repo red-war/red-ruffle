@@ -39,11 +39,23 @@ pub fn add_event_listener<'gc>(
     let use_capture = args.get_bool(2);
     let priority = args.get_i32(3);
 
-    //TODO: If we ever get weak GC references, we should respect `useWeakReference`.
+    // Movies also ask for this with functions that nothing else refers to, such as for what to do
+    // once a picture has been loaded. They get away with it in Flash Player, which isn't quick to
+    // collect garbage. Here, such a function could well be gone before it's needed.
+    let is_method = listener.executable().bound_receiver().is_some();
+    let use_weak_reference = args.get_bool(4) && is_method;
+
     dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .add_event_listener(event_type, priority, listener, use_capture);
+        .add_event_listener(
+            event_type,
+            priority,
+            listener,
+            use_capture,
+            use_weak_reference,
+            activation.gc(),
+        );
 
     Avm2::register_broadcast_listener(activation.context, this, event_type);
 
@@ -85,7 +97,7 @@ pub fn has_event_listener<'gc>(
     let does_have = dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
+        .has_event_listener(event_type, activation.gc())
         .into();
 
     Ok(does_have)
@@ -105,7 +117,7 @@ pub fn will_trigger<'gc>(
     if dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
+        .has_event_listener(event_type, activation.gc())
     {
         return Ok(true.into());
     }

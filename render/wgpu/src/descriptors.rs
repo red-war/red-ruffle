@@ -1,6 +1,7 @@
 use crate::buffer_builder::BufferBuilder;
 use crate::filters::{FilterVertex, Filters};
 use crate::layouts::BindLayouts;
+use crate::recycler::TextureRecycler;
 use crate::shaders::Shaders;
 use crate::{BitmapSamplers, Pipelines, PosColorVertex, PosUvVertex, PosVertex};
 use fnv::FnvHashMap;
@@ -20,10 +21,11 @@ pub struct Descriptors {
     pub bitmap_samplers: BitmapSamplers,
     pub bind_layouts: BindLayouts,
     pub quad: Quad,
-    copy_pipeline: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), wgpu::RenderPipeline>>,
+    copy_pipeline: Mutex<FnvHashMap<(u32, wgpu::TextureFormat, bool), wgpu::RenderPipeline>>,
     pub shaders: Shaders,
     pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<Pipelines>>>,
     pub filters: Filters,
+    pub(crate) texture_recycler: Arc<TextureRecycler>,
 }
 
 impl Debug for Descriptors {
@@ -61,20 +63,23 @@ impl Descriptors {
             shaders,
             pipelines: Default::default(),
             filters,
+            texture_recycler: Default::default(),
         }
     }
 
+    /// `has_stencil` tells whether the render pass that this is for has a stencil buffer.
     pub fn copy_pipeline(
         &self,
         format: wgpu::TextureFormat,
         msaa_sample_count: u32,
+        has_stencil: bool,
     ) -> wgpu::RenderPipeline {
         let mut pipelines = self
             .copy_pipeline
             .lock()
             .expect("Pipelines should not be already locked");
         pipelines
-            .entry((msaa_sample_count, format))
+            .entry((msaa_sample_count, format, has_stencil))
             .or_insert_with(|| {
                 let copy_texture_pipeline_layout =
                     &self
@@ -115,14 +120,20 @@ impl Descriptors {
                             unclipped_depth: false,
                             conservative: false,
                         },
-                        depth_stencil: None,
+                        depth_stencil: has_stencil.then(|| wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Stencil8,
+                            depth_write_enabled: Some(false),
+                            depth_compare: Some(wgpu::CompareFunction::Always),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
                         multisample: wgpu::MultisampleState {
                             count: msaa_sample_count,
                             mask: !0,
                             alpha_to_coverage_enabled: false,
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: crate::pipeline_cache::current().as_ref(),
                     })
             })
             .clone()

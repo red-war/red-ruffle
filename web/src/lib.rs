@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used)]
 
 //! Ruffle web frontend.
+#[cfg(target_arch = "wasm32")]
+mod allocator;
 mod audio;
 mod builder;
 mod external_interface;
@@ -17,7 +19,7 @@ use input::{web_input_to_ruffle_key_descriptor, web_to_ruffle_text_control};
 use js_sys::{Error as JsError, Uint8Array};
 use ruffle_core::context::UpdateContext;
 use ruffle_core::context_menu::ContextMenuCallback;
-use ruffle_core::events::{GamepadButton, MouseButton, MouseWheelDelta, TextControlCode};
+use ruffle_core::events::{GamepadButton, ImeEvent, MouseButton, MouseWheelDelta, TextControlCode};
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, Player, PlayerEvent, StaticCallstack, ViewportDimensions};
 use ruffle_web_common::JsResult;
@@ -126,6 +128,7 @@ struct RuffleInstance {
     animation_handler: Option<AnimationHandler>, // requestAnimationFrame callback
     animation_handler_id: Option<NonZeroI32>,    // requestAnimationFrame id
     background_tick_mode: bool,
+    frames_drawn: u32,
     mouse_move_callback: Option<JsCallback<PointerEvent>>,
     mouse_enter_callback: Option<JsCallback<PointerEvent>>,
     mouse_leave_callback: Option<JsCallback<PointerEvent>>,
@@ -368,6 +371,39 @@ impl RuffleHandle {
         let _ = self.with_core_mut(|core| core.set_volume(value));
     }
 
+    pub fn set_fit_windows(&self, fit: bool) {
+        let _ = self.with_core_mut(|core| core.set_fit_windows(fit));
+    }
+
+    pub fn set_footer_height(&self, height: f64) {
+        let _ = self.with_core_mut(|core| core.set_footer_height(height));
+    }
+
+    /// Shows text that can still change, such as Latin letters that will become Chinese characters.
+    pub fn compose_text(&self, text: String) {
+        let end = text.len();
+        let event = PlayerEvent::Ime(ImeEvent::Preedit(text, Some((end, end))));
+        let _ = self.with_core_mut(|core| core.handle_event(event));
+    }
+
+    /// Inserts text, in place of what is being composed.
+    pub fn commit_text(&self, text: String) {
+        let event = PlayerEvent::Ime(ImeEvent::Commit(text));
+        let _ = self.with_core_mut(|core| core.handle_event(event));
+    }
+
+    /// The number of frames drawn so far, how many of them content wants to have per second, and
+    /// the size of the memory in bytes.
+    pub fn performance(&self) -> Option<Box<[f64]>> {
+        let frame_rate = self.with_core(|core| core.frame_rate()).ok()?;
+        let frames_drawn = self.with_instance(|instance| instance.frames_drawn).ok()?;
+        #[cfg(target_arch = "wasm32")]
+        let memory = core::arch::wasm32::memory_size::<0>() as f64 * 65536.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let memory = 0.0;
+        Some(Box::new([frames_drawn.into(), frame_rate, memory]))
+    }
+
     pub fn renderer_debug_info(&self) -> JsValue {
         self.with_core(|core| JsValue::from_str(&core.renderer().debug_info()))
             .unwrap_or(JsValue::NULL)
@@ -553,6 +589,7 @@ impl RuffleHandle {
             animation_handler: None,
             animation_handler_id: None,
             background_tick_mode: false,
+            frames_drawn: 0,
             mouse_move_callback: None,
             mouse_enter_callback: None,
             mouse_leave_callback: None,
@@ -1131,6 +1168,7 @@ impl RuffleHandle {
 
     fn tick(self, timestamp: f64) {
         let mut dt = 0.0;
+        let mut is_hidden = false;
         let mut new_dimensions = None;
         let mut gamepad_button_events = Vec::new();
         let _ = self.with_instance_mut(|instance| {
@@ -1212,6 +1250,8 @@ impl RuffleHandle {
                 }
             }
 
+            is_hidden = instance.background_tick_mode;
+
             // Request next animation frame (skipped in background tick mode).
             if !instance.background_tick_mode {
                 if let Some(handler) = &instance.animation_handler {
@@ -1235,7 +1275,7 @@ impl RuffleHandle {
         });
 
         // Tick the Ruffle core.
-        let _ = self.with_core_mut(|core| {
+        let is_drawn = self.with_core_mut(|core| {
             for event in gamepad_button_events {
                 core.handle_event(event);
             }
@@ -1256,10 +1296,17 @@ impl RuffleHandle {
             core.tick(FloatDuration::from_millis(dt));
 
             // Render if the core signals a new frame, or if we resized.
-            if core.needs_render() || new_dimensions.is_some() {
+            let needs_render = !is_hidden && (core.needs_render() || new_dimensions.is_some());
+            if needs_render {
                 core.render();
             }
+            needs_render
         });
+        if let Ok(true) = is_drawn {
+            let _ = self.with_instance_mut(|instance| {
+                instance.frames_drawn = instance.frames_drawn.wrapping_add(1);
+            });
+        }
     }
 
     fn on_metadata(self, swf_header: &ruffle_core::swf::HeaderExt) {

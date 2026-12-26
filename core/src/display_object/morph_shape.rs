@@ -79,7 +79,7 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
         } else {
             tracing::warn!("PlaceObject: expected morph shape at character ID {}", id);
         }
-        self.invalidate_cached_bitmap();
+        self.check_cached_bitmap();
     }
 
     fn object1(self) -> Option<crate::avm1::Object<'gc>> {

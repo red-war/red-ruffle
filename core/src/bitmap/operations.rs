@@ -8,7 +8,7 @@ use crate::bitmap::bitmap_data::{
 };
 use crate::bitmap::turbulence::Turbulence;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{RenderOptions, TDisplayObject};
+use crate::display_object::{DisplayObject, RenderOptions, TDisplayObject};
 use gc_arena::Mutation;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -26,6 +26,7 @@ use std::cell::{Ref, RefMut};
 use swf::{BlendMode, ColorTransform, Fixed8, Fixed16, Rectangle, Twips};
 
 mod copy_on_cpu;
+mod draw_on_cpu;
 
 /// AVM1 and AVM2 have a shared set of operations they can perform on BitmapDatas.
 /// Instead of directly manipulating the BitmapData in each place, they should call
@@ -768,7 +769,7 @@ pub fn compare<'gc>(
     let pixels = left
         .pixels()
         .iter()
-        .zip(right.pixels())
+        .zip(right.pixels().iter())
         .map(|(bitmap_pixel, other_pixel)| {
             let bitmap_pixel = bitmap_pixel.to_un_multiplied_alpha();
             let other_pixel = other_pixel.to_un_multiplied_alpha();
@@ -1073,6 +1074,7 @@ pub fn copy_pixels<'gc>(
         return;
     }
 
+    target.add_origin(context.gc(), source_bitmap);
     copy_on_cpu(
         context.gc(),
         context.renderer,
@@ -1427,7 +1429,7 @@ pub fn generate_filter_rect(
                     renderer,
                 );
 
-                displacement_growth(map.pixels(), filter)
+                displacement_growth(&map.pixels(), filter)
             });
 
             FilterMargins::symmetric(x, y)
@@ -1633,6 +1635,21 @@ pub fn apply_filter<'gc>(
         return;
     }
 
+    if let Filter::ColorMatrixFilter(filter) = &filter
+        && draw_on_cpu::apply_color_matrix_on_cpu(
+            context.gc(),
+            context.renderer,
+            source,
+            source_point,
+            source_size,
+            target,
+            dest_point,
+            filter,
+        )
+    {
+        return;
+    }
+
     let source_handle = source.bitmap_handle(context.gc(), context.renderer);
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
@@ -1737,12 +1754,24 @@ pub fn draw<'gc>(
     clip_rect: Option<Rectangle<Twips>>,
     quality: StageQuality,
 ) -> Result<(), BitmapDataDrawError> {
+    if let IBitmapDrawable::DisplayObject(source) = source {
+        context.orphan_manager.keep_running(source);
+    }
+
     // Calculate the maximum potential area that this draw call will affect
     let bounds = transform.matrix * source.bounds();
     let mut dirty_region = PixelRegion::from(bounds);
     dirty_region.clamp(target.width(), target.height());
     if dirty_region.width() == 0 || dirty_region.height() == 0 {
         return Ok(());
+    }
+
+    match source {
+        IBitmapDrawable::BitmapData(source) => target.add_origin(context.gc(), source),
+        IBitmapDrawable::DisplayObject(DisplayObject::Bitmap(source)) => {
+            target.add_origin(context.gc(), source.bitmap_data());
+        }
+        _ => {}
     }
 
     // This can be a simple and efficient blit as long as:
@@ -1817,6 +1846,22 @@ pub fn draw<'gc>(
                 }
                 return Ok(());
             }
+        } else if smoothing
+            && (blend_mode == BlendMode::Normal || blend_mode == BlendMode::Layer)
+            && transform.color_transform == ColorTransform::default()
+            && transform.perspective_projection.is_none()
+            && clip_rect.is_none()
+            && draw_on_cpu::draw_on_cpu(
+                context.gc(),
+                context.renderer,
+                *source,
+                target,
+                dirty_region,
+                transform.matrix,
+                quality,
+            )
+        {
+            return Ok(());
         }
     }
 
@@ -1832,8 +1877,11 @@ pub fn draw<'gc>(
         library: context.library,
         ui: context.ui,
         transform_stack: &mut transform_stack,
-        is_offscreen: true,
+        visible_bounds: None,
+        sides: None,
+        motion: None,
         use_bitmap_cache: false,
+        stretch_bitmap_cache: false,
         stage: context.stage,
         player_runtime: context.avm2.player_runtime,
     };

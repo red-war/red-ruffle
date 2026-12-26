@@ -565,7 +565,33 @@ impl<'a> Reader<'a> {
         ))
     }
 
+    /// Reads the shape of a glyph in a font.
+    pub fn read_glyph_shape(&mut self) -> Result<Vec<ShapeRecord>> {
+        let num_bits = self.read_u8()?;
+        let mut shape_context = ShapeContext {
+            swf_version: self.version(),
+            shape_version: 1,
+            num_fill_bits: num_bits >> 4,
+            num_line_bits: num_bits & 0b1111,
+        };
+        let mut shape_records = vec![];
+        let mut bits = self.bits();
+        while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
+            shape_records.push(record);
+        }
+        Ok(shape_records)
+    }
+
     pub fn read_define_font_1(&mut self) -> Result<Font1> {
+        self.read_define_font_1_with(Self::read_glyph_shape)
+    }
+
+    /// Like `read_define_font_1`, but has `read_shape` called for the shape of each glyph. That has to
+    /// read all of it, since the next one follows.
+    pub fn read_define_font_1_with<S>(
+        &mut self,
+        mut read_shape: impl FnMut(&mut Self) -> Result<S>,
+    ) -> Result<Font1<S>> {
         let id = self.read_u16()?;
         let num_glyphs = self.read_u16()? / 2;
 
@@ -575,25 +601,23 @@ impl<'a> Reader<'a> {
 
         let mut glyphs = Vec::with_capacity(num_glyphs as usize);
         for _ in 0..num_glyphs {
-            let mut glyph = vec![];
-            let num_bits = self.read_u8()?;
-            let mut shape_context = ShapeContext {
-                swf_version: self.version(),
-                shape_version: 1,
-                num_fill_bits: num_bits >> 4,
-                num_line_bits: num_bits & 0b1111,
-            };
-            let mut bits = self.bits();
-            while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                glyph.push(record);
-            }
-            glyphs.push(glyph);
+            glyphs.push(read_shape(self)?);
         }
 
         Ok(Font1 { id, glyphs })
     }
 
     pub fn read_define_font_2(&mut self, version: u8) -> Result<Font2<'a>> {
+        self.read_define_font_2_with(version, Self::read_glyph_shape)
+    }
+
+    /// Like `read_define_font_2`, but has `read_shape` called for the shape of each glyph. That can
+    /// also only remember where the reader is, for calling `read_glyph_shape` there later.
+    pub fn read_define_font_2_with<S>(
+        &mut self,
+        version: u8,
+        mut read_shape: impl FnMut(&mut Self) -> Result<S>,
+    ) -> Result<Font2<'a, S>> {
         let id = self.read_character_id()?;
         let flags = FontFlag::from_bits_truncate(self.read_u8()?);
         let language = self.read_language()?;
@@ -602,15 +626,7 @@ impl<'a> Reader<'a> {
         let name = self.read_str_with_len()?;
 
         let num_glyphs = self.read_u16()? as usize;
-        let mut glyphs = vec![
-            Glyph {
-                shape_records: vec![],
-                code: 0,
-                advance: 0,
-                bounds: None,
-            };
-            num_glyphs
-        ];
+        let mut glyphs = Vec::with_capacity(num_glyphs);
 
         // SWF19 p. 164 doesn't make it super clear: If there are no glyphs,
         // then the following tables are omitted. But the table offset values
@@ -645,21 +661,14 @@ impl<'a> Reader<'a> {
             };
 
             // GlyphShapeTable
-            for (i, glyph) in glyphs.iter_mut().enumerate() {
-                self.seek_absolute(offsets_ref, offsets[i] as usize);
-
-                let num_bits = self.read_u8()?;
-                let mut shape_context = ShapeContext {
-                    swf_version: self.version(),
-                    shape_version: 1,
-                    num_fill_bits: num_bits >> 4,
-                    num_line_bits: num_bits & 0b1111,
-                };
-
-                let mut bits = self.bits();
-                while let Some(record) = Self::read_shape_record(&mut bits, &mut shape_context)? {
-                    glyph.shape_records.push(record);
-                }
+            for offset in offsets {
+                self.seek_absolute(offsets_ref, offset as usize);
+                glyphs.push(Glyph {
+                    shape_records: read_shape(self)?,
+                    code: 0,
+                    advance: 0,
+                    bounds: None,
+                });
             }
 
             self.seek_absolute(offsets_ref, code_table_offset as usize);

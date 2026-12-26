@@ -4,7 +4,7 @@ use super::interner::{AvmAtom, AvmStringInterner};
 use super::repr::AvmStringRepr;
 
 use gc_arena::{Gc, Mutation};
-use ruffle_wstr::{WStr, WString};
+use ruffle_wstr::WStr;
 use std::{borrow::Cow, ops::Range};
 
 /// Context for managing `AvmString`s: allocating them, interning them, etc...
@@ -88,7 +88,8 @@ impl<'gc> StringContext<'gc> {
         if let Some(s) = self.common().ascii_chars.get(c as usize) {
             (*s).into()
         } else {
-            AvmString::new(self.gc(), WString::from_unit(c))
+            self.interner
+                .short_string(self.gc(), WStr::from_units(&[c]))
         }
     }
 
@@ -102,6 +103,13 @@ impl<'gc> StringContext<'gc> {
     pub fn substring(&self, s: AvmString<'gc>, range: Range<usize>) -> AvmString<'gc> {
         self.interner
             .substring(self.gc(), s, range.start, range.end)
+    }
+
+    /// Like `substring`, but tends to return the same string again if it's short.
+    #[must_use]
+    pub fn shared_substring(&self, s: AvmString<'gc>, range: Range<usize>) -> AvmString<'gc> {
+        self.interner
+            .shared_substring(self.gc(), s, range.start, range.end)
     }
 }
 

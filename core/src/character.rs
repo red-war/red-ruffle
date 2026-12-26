@@ -2,6 +2,7 @@ use std::cell::OnceCell;
 
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
+use crate::bitmap::pixels::Pixels;
 use crate::display_object::{
     Avm1Button, Avm2Button, BitmapClass, EditText, Graphic, MorphShape, MovieClip, Text, Video,
 };
@@ -128,6 +129,33 @@ impl CompressedBitmap {
                 width: define_bits_lossless.width.into(),
                 height: define_bits_lossless.height.into(),
             },
+        }
+    }
+
+    /// Like `decode`, but only does the work once for each larger bitmap. Also returns whether it can
+    /// be transparent.
+    pub fn decode_pixels(&self) -> Result<(Pixels, bool), RenderError> {
+        let decode = || self.decode();
+        match self {
+            CompressedBitmap::Jpeg {
+                data,
+                alpha,
+                jpeg_tables,
+                ..
+            } => {
+                let [alpha, jpeg_tables] =
+                    [alpha, jpeg_tables].map(|part| part.as_ref().map_or(&[][..], SwfSlice::data));
+                let sources = [data.data(), alpha, jpeg_tables];
+                Pixels::decode("jpeg", &sources, self.size(), decode)
+            }
+            CompressedBitmap::Lossless(bitmap) => {
+                let description = format!(
+                    "{} {:?} {} {}",
+                    bitmap.version, bitmap.format, bitmap.width, bitmap.height
+                );
+                let sources = [bitmap.data.data(), description.as_bytes()];
+                Pixels::decode("lossless", &sources, self.size(), decode)
+            }
         }
     }
 

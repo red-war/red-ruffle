@@ -3,17 +3,20 @@
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) mult_color: vec4<f32>,
+    @location(2) add_color: vec4<f32>,
 };
 
+@group(1) @binding(0) var<uniform> transforms: array<common__Transforms, max_transforms>;
 @group(2) @binding(0) var parent_texture: texture_2d<f32>;
 @group(2) @binding(1) var current_texture: texture_2d<f32>;
 @group(2) @binding(2) var texture_sampler: sampler;
 
 @vertex
-fn main_vertex(in: common__VertexInput) -> VertexOutput {
-    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
+fn main_vertex(in: common__VertexInput, @builtin(instance_index) instanceIndex: u32) -> VertexOutput {
+    let pos = common__globals.global_matrix * (transforms[instanceIndex].world_matrix * vec4<f32>(in.position.x, in.position.y, 0.0, 1.0));
     let uv = vec2<f32>(in.position.xy);
-    return VertexOutput(pos, uv);
+    return VertexOutput(pos, uv, transforms[instanceIndex].mult_color, transforms[instanceIndex].add_color);
 }
 
 fn blend_func(src: vec3<f32>, dst: vec3<f32>) -> vec3<f32> {
@@ -23,9 +26,9 @@ fn blend_func(src: vec3<f32>, dst: vec3<f32>) -> vec3<f32> {
 @fragment
 fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // dst is the parent pixel we're blending onto
-    var dst: vec4<f32> = textureSample(parent_texture, texture_sampler, in.uv);
+    var dst: vec4<f32> = textureLoad(parent_texture, vec2<i32>(in.position.xy), 0);
     // src is the pixel that we want to apply
-    var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+    var src: vec4<f32> = common__transform_color(textureSample(current_texture, texture_sampler, in.uv), in.mult_color, in.add_color);
 
     // Flash does the following, which makes this not a pure multiply:
     // If src.a is 0, don't write anything

@@ -1,0 +1,68 @@
+// Base64
+0 bytes at 0, bigEndian: 
+1 bytes at 0, bigEndian: 66
+2 bytes at 0, bigEndian: 666f
+3 bytes at 0, bigEndian: 666f6f
+6 bytes at 0, bigEndian: 666f6f626172
+3 bytes at 0, bigEndian: fbffbf
+7 bytes at 0, bigEndian: 666f6f62666f6f
+3 bytes at 0, bigEndian: 666f00
+3 bytes at 0, bigEndian: 666ffd
+3 bytes at 0, bigEndian: 666f3f
+Error 1009
+// It's the same for longer text
+5336 true
+// The results are different objects
+3 bytes at 1, bigEndian: 216f6f
+3 bytes at 0, bigEndian: 666f6f
+// Another alphabet
+1 bytes at 0, bigEndian: 66
+3 bytes at 0, bigEndian: 666f6f
+3 bytes at 0, bigEndian: fbffbf
+// It keeps count
+3 bytes at 0, bigEndian: 666f6f
+3 bytes at 0, bigEndian: 666f6f
+3 bytes at 0, bigEndian: 666f6f
+count: 3
+// It isn't Base64 at all
+4 bytes at 4, bigEndian: 5a6d3976
+3 bytes at 3, bigEndian: e4b880
+// XXTEA
+8 f179574d577721aa
+1 bytes at 1, littleEndian: 61
+data: 8 8 littleEndian
+key: 10 10 littleEndian
+8 180dd0a094f17d2f
+4 bytes at 4, littleEndian: 61626364
+data: 8 8 littleEndian
+key: 10 10 littleEndian
+12 88aac53a17f228d56e8e6bdf
+7 bytes at 7, littleEndian: 61626364656667
+data: 12 12 littleEndian
+key: 10 10 littleEndian
+76 b953fc7927fed3835d430d02
+71 bytes at 71, littleEndian: 536f6d6520746578742074686174206973206120
+data: 76 76 littleEndian
+key: 10 10 littleEndian
+// It's the same for more data
+4004 true
+// Other lengths of keys
+9 bytes at 9, littleEndian: 536f6d652074657874
+9 bytes at 9, littleEndian: 536f6d652074657874
+9 bytes at 9, littleEndian: 536f6d652074657874
+9 bytes at 9, littleEndian: 536f6d652074657874
+// The wrong key
+null
+// There is no data
+0 bytes at 0, bigEndian: 
+// There is something missing
+null
+data: 7 7 littleEndian
+// The data is its own key
+null
+// There is no key
+Error 1009
+// The other direction looks the same from outside
+12 bytes at 12, littleEndian: 7b2c1dc1b40415eed634f650
+// Nothing but a combination of both
+4 bytes at 4, bigEndian: 120d0e01

@@ -27,6 +27,10 @@ impl<'gc> AvmString<'gc> {
         Self(Gc::new(gc_context, repr))
     }
 
+    pub fn new_ascii(gc_context: &Mutation<'gc>, bytes: &[u8]) -> Self {
+        Self::new(gc_context, WStr::from_units(bytes))
+    }
+
     pub fn new_utf8<'s, S: Into<Cow<'s, str>>>(gc_context: &Mutation<'gc>, string: S) -> Self {
         let buf = match string.into() {
             Cow::Owned(utf8) => WString::from_utf8_owned(utf8),
@@ -49,6 +53,12 @@ impl<'gc> AvmString<'gc> {
     pub fn substring(mc: &Mutation<'gc>, string: AvmString<'gc>, start: usize, end: usize) -> Self {
         let repr = AvmStringRepr::new_dependent(string.0, start, end);
         Self(Gc::new(mc, repr))
+    }
+
+    /// Returns the hash of this string, and remembers it. That's why this always has to be called with
+    /// the same function.
+    pub fn cached_hash(&self, calculate: impl FnOnce(&WStr) -> u32) -> u32 {
+        self.0.cached_hash(calculate)
     }
 
     pub fn is_dependent(&self) -> bool {
@@ -110,7 +120,7 @@ impl<'gc> AvmString<'gc> {
         Gc::as_ptr(self.0) as *const ()
     }
 
-    /// Like [`WStr::split`], but yields dependent `AvmString`s
+    /// Like [`WStr::split`], but yields dependent `AvmString`s. Short ones are shared instead.
     pub fn split_dependent<'a, P>(
         self,
         context: &'a StringContext<'gc>,
@@ -121,7 +131,7 @@ impl<'gc> AvmString<'gc> {
     {
         self.as_wstr()
             .split_indices(pattern)
-            .map(move |range| context.substring(self, range))
+            .map(move |range| context.shared_substring(self, range))
     }
 }
 
