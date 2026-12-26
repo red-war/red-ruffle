@@ -4,6 +4,7 @@ use crate::utils::{BufferDimensions, remove_srgb};
 use ruffle_render::bitmap::PixelRegion;
 use std::fmt::Debug;
 use std::ops::Deref;
+use std::time::{Duration, Instant};
 use tracing::instrument;
 
 pub trait RenderTargetFrame: Debug {
@@ -28,6 +29,11 @@ pub trait RenderTarget: Debug + 'static {
     /// may attempt to recreate the swap chain via [`RenderTarget::resize`].
     fn get_next_texture(&mut self) -> Option<Self::Frame>;
 
+    /// How long that took the last time, because the frames before it were still on their way.
+    fn waiting_time(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
         &self,
         device: &wgpu::Device,
@@ -41,6 +47,7 @@ pub trait RenderTarget: Debug + 'static {
 pub struct SwapChainTarget {
     window_surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    waiting_time: Duration,
 }
 
 #[derive(Debug)]
@@ -85,6 +92,19 @@ impl SwapChainTarget {
             // No surface (rendering to texture), default to linear RBGA.
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
 
+        // The screen takes pictures one by one. If there's ever one too many on its way there, all that come after it have to
+        // wait. Those of `ThreadedRenderBackend` are made for a certain time, so it's better if a new one takes the place of
+        // one that is still waiting. On Android, there's enough room for all of them.
+        let present_mode = if cfg!(not(target_os = "android"))
+            && capabilities
+                .present_modes
+                .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+
         let linear_format = remove_srgb(format);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -92,7 +112,7 @@ impl SwapChainTarget {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             // Android only gives a picture back once the screen shows the next one. If all others are
             // still on their way there, that leaves too little time for drawing.
             desired_maximum_frame_latency: if cfg!(target_os = "android") { 3 } else { 2 },
@@ -111,6 +131,7 @@ impl SwapChainTarget {
         let target = Self {
             surface_config,
             window_surface: surface,
+            waiting_time: Duration::ZERO,
         };
         target.configure(device);
         target
@@ -146,7 +167,10 @@ impl RenderTarget for SwapChainTarget {
     }
 
     fn get_next_texture(&mut self) -> Option<Self::Frame> {
-        let texture = match self.window_surface.get_current_texture() {
+        let start = Instant::now();
+        let texture = self.window_surface.get_current_texture();
+        self.waiting_time = start.elapsed();
+        let texture = match texture {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
             // The texture is still usable - no reason to waste an already
             // acquired frame. Ideally the surface should also be reconfigured
@@ -166,6 +190,10 @@ impl RenderTarget for SwapChainTarget {
         });
 
         Some(SwapChainTargetFrame { texture, view })
+    }
+
+    fn waiting_time(&self) -> Duration {
+        self.waiting_time
     }
 
     #[instrument(level = "debug", skip_all)]

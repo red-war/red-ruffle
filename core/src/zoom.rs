@@ -28,7 +28,7 @@ const MIN_SCALE: f64 = 0.4;
 const MAX_SCALE: f64 = 2.0;
 
 /// What's this close to the usual scale once the fingers are gone was probably meant to be that.
-const USUAL_SCALES: RangeInclusive<f64> = 0.94..=1.06;
+pub const USUAL_SCALES: RangeInclusive<f64> = 0.94..=1.06;
 
 /// A finger that doesn't get farther than this is about what's below it.
 const TAP_DISTANCE: f64 = 10.0;
@@ -342,6 +342,11 @@ impl SceneZoom {
         self.press
             .as_ref()
             .is_some_and(|press| press.pinch.is_some())
+    }
+
+    /// How much larger than usual the scene is.
+    pub fn scale(&self) -> f64 {
+        self.scene.as_ref().map_or(1.0, |scene| scene.scale)
     }
 
     /// Notices when there's another scene.

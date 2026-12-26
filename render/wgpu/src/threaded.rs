@@ -30,11 +30,18 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 use swf::Color;
+
+/// Whether to find out how long pictures take. Android has times of its own for them, so it wouldn't be of any use there.
+const KNOWS_DRAWING_TIME: bool = cfg!(not(target_os = "android"));
+
+/// Getting something to draw on takes less than this unless all of it is in use.
+const MAX_WAITING_TIME: Duration = Duration::from_millis(2);
 
 /// How many frames the movie can be ahead of what is drawn.
 const MAX_WAITING_FRAMES: usize = 1;
@@ -52,7 +59,8 @@ pub enum FrameTiming {
     /// the one before have ended.
     Urgent(Duration),
 
-    /// It's still the same frame of the movie, but something in it has changed.
+    /// It's still the same frame of the movie, but someone has changed something in it and wants to see
+    /// that as well.
     Same,
 }
 
@@ -66,6 +74,34 @@ pub struct Picture {
 
 type Observer = Box<dyn FnMut(Picture) + Send>;
 
+/// How long something usually takes that happens all the time.
+///
+/// This hardly changes because of single ones that take much longer, whatever the reason.
+#[derive(Debug, Default)]
+pub struct UsualTime(AtomicU32);
+
+impl UsualTime {
+    /// By how many microseconds this can change at once.
+    const STEP: u32 = 32;
+
+    /// Four out of five take less than what this gets to.
+    pub fn add(&self, time: Duration) {
+        let last = self.0.load(Ordering::Relaxed);
+        let new = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
+        let next = if new > last {
+            new.min(last + 4 * Self::STEP)
+        } else {
+            new.max(last.saturating_sub(Self::STEP))
+        };
+        // It doesn't matter if another thread has done the same in the meantime
+        self.0.store(next, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed).into())
+    }
+}
+
 /// A frame of the movie.
 struct Scene {
     clear: Color,
@@ -73,6 +109,9 @@ struct Scene {
     cache_entries: Vec<BitmapCacheEntry>,
     has_motion: bool,
     frame: u64,
+
+    /// Whether to show this with the next picture, even if that is for a time before the start.
+    is_awaited: bool,
 
     /// When everything is at the places of the previous frame, and how long it takes to get to the new
     /// ones from there.
@@ -137,10 +176,16 @@ struct Painter<T: RenderTarget> {
     /// Whether textures have changed since then, so that the scene can't be drawn again.
     is_outdated: bool,
 
+    /// Whether the last picture could only be drawn once the screen had taken another one.
+    has_waited: bool,
+
     /// The start and the duration of the last frame that has arrived.
     last_timing: Option<(Instant, Duration)>,
     last_refresh: Option<Instant>,
     observer: Option<Observer>,
+
+    /// How long pictures take until the graphics processor is done with them, see `Refresher`.
+    drawing_time: Arc<UsualTime>,
 
     /// See `start_recycling`.
     pictures: Sender<()>,
@@ -167,6 +212,7 @@ impl<T: RenderTarget> Painter<T> {
         const MAX_SCENES: usize = 3;
 
         let now = Instant::now();
+        scene.is_awaited = !matches!(timing, FrameTiming::Next(_));
         (scene.start, scene.duration) = match (timing, self.last_timing) {
             (FrameTiming::Next(duration), Some((start, last_duration))) => {
                 (next_start(now, start + last_duration), duration)
@@ -220,11 +266,15 @@ impl<T: RenderTarget> Painter<T> {
     /// Draws what the screen should show at the given time, unless that's what it shows already.
     fn refresh(&mut self, time: Instant) {
         self.last_refresh = Some(Instant::now());
-        let is_due = |task: &Task<T>| matches!(task, Task::Show(scene) if scene.start <= time);
+        let is_due = |task: &Task<T>| matches!(task, Task::Show(scene) if scene.is_awaited || scene.start <= time);
         while self.tasks.iter().any(is_due) {
             self.advance();
         }
         if !self.has_screen {
+            return;
+        }
+        if std::mem::take(&mut self.has_waited) {
+            // There's one too many on the way to the screen, and all after it would have to wait as well.
             return;
         }
         let Some(scene) = self.scene.as_mut().filter(|_| !self.is_outdated) else {
@@ -245,6 +295,9 @@ impl<T: RenderTarget> Painter<T> {
         };
         let (clear, frame) = (scene.clear, scene.frame);
         self.draw(clear, commands, vec![], frame);
+        // On Android, there's more room for them, and it's normal to wait for a moment.
+        self.has_waited = cfg!(not(target_os = "android"))
+            && self.backend.target().waiting_time() > MAX_WAITING_TIME;
     }
 
     fn draw(
@@ -256,6 +309,11 @@ impl<T: RenderTarget> Painter<T> {
     ) {
         let start = Instant::now();
         self.backend.submit_frame(clear, commands, cache_entries);
+        if KNOWS_DRAWING_TIME {
+            let drawing_time = self.drawing_time.clone();
+            let queue = &self.backend.descriptors().queue;
+            queue.on_submitted_work_done(move || drawing_time.add(start.elapsed()));
+        }
         let _ = self.pictures.send(());
         if let Some(observer) = &mut self.observer {
             observer(Picture {
@@ -272,6 +330,7 @@ pub struct Refresher<T: RenderTarget> {
 
     /// The time that the thread has been asked for, until it gets to that.
     time: Arc<Mutex<Option<Instant>>>,
+    drawing_time: Arc<UsualTime>,
 }
 
 impl<T: RenderTarget> Refresher<T> {
@@ -285,6 +344,7 @@ impl<T: RenderTarget> Refresher<T> {
         let refresher = Self {
             jobs: self.jobs.clone(),
             time: self.time.clone(),
+            drawing_time: self.drawing_time.clone(),
         };
         self.jobs
             .send(Box::new(move |painter| {
@@ -294,6 +354,11 @@ impl<T: RenderTarget> Refresher<T> {
                 }
             }))
             .is_ok()
+    }
+
+    /// How long it usually takes after `refresh` until the graphics processor is done. Isn't known on Android.
+    pub fn drawing_time(&self) -> Duration {
+        self.drawing_time.get()
     }
 
     /// Has nothing shown any more, until the backend gets another surface. The current one isn't in use
@@ -325,6 +390,7 @@ pub struct ThreadedRenderBackend<T: RenderTarget> {
     jobs: Option<Sender<Job<T>>>,
     waiting_frames: SyncSender<()>,
     thread: Option<JoinHandle<()>>,
+    drawing_time: Arc<UsualTime>,
 
     /// Whether someone asks for the pictures. Otherwise, each frame of the movie is shown once.
     has_refresher: bool,
@@ -433,7 +499,12 @@ fn to_owned(argument: &PixelBenderShaderArgument<'_>) -> PixelBenderShaderArgume
 /// otherwise happen with the next submission, where it can take as long as drawing a whole picture.
 /// It ends with the sender of what this expects, which has to get an item for each picture.
 fn start_recycling(device: wgpu::Device, pictures: Receiver<()>) -> std::io::Result<()> {
-    const INTERVAL: Duration = Duration::from_millis(3);
+    // This also is when it's noticed that a picture is done.
+    const INTERVAL: Duration = if KNOWS_DRAWING_TIME {
+        Duration::from_micros(500)
+    } else {
+        Duration::from_millis(3)
+    };
 
     let run = move || {
         while pictures.recv().is_ok() {
@@ -460,6 +531,8 @@ where
         let dimensions = backend.viewport_dimensions();
         let debug_info = backend.debug_info().into_owned();
 
+        let drawing_time = Arc::new(UsualTime::default());
+        let painter_drawing_time = drawing_time.clone();
         let (jobs, received_jobs) = channel::<Job<T>>();
         let (waiting_frames, received_frames) = sync_channel(MAX_WAITING_FRAMES);
         let thread = Builder::new().name("drawing".into()).spawn(move || {
@@ -472,9 +545,11 @@ where
                 has_screen: true,
                 scene: None,
                 is_outdated: false,
+                has_waited: false,
                 last_timing: None,
                 last_refresh: None,
                 observer: None,
+                drawing_time: painter_drawing_time,
                 pictures,
                 is_done: false,
             });
@@ -493,6 +568,7 @@ where
             jobs: Some(jobs),
             waiting_frames,
             thread: Some(thread),
+            drawing_time,
             has_refresher: false,
             timing: FrameTiming::Next(Duration::ZERO),
             frames: 0,
@@ -513,6 +589,7 @@ impl<T: RenderTarget> ThreadedRenderBackend<T> {
         Refresher {
             jobs: self.jobs.clone().expect("only taken when this is dropped"),
             time: Default::default(),
+            drawing_time: self.drawing_time.clone(),
         }
     }
 
@@ -720,6 +797,7 @@ impl<T: RenderTarget> RenderBackend for ThreadedRenderBackend<T> {
                     commands,
                     cache_entries,
                     frame,
+                    is_awaited: false,
                     start: Instant::now(),
                     duration: Duration::ZERO,
                     drawn_progress: None,

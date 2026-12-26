@@ -1142,6 +1142,11 @@ impl Player {
         true
     }
 
+    /// How much larger than usual the scene is. There are limits to that, whatever the fingers do.
+    pub fn scene_scale(&self) -> f64 {
+        self.scene_zoom.scale()
+    }
+
     fn move_mouse(&mut self, place: Vector) {
         let [x, y] = self.to_viewport(place);
         self.handle_input_event(PlayerEvent::MouseMove { x, y });
