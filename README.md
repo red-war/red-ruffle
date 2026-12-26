@@ -1,3 +1,37 @@
+# red-ruffle
+
+[Ruffle](https://github.com/ruffle-rs/ruffle) 的修改版，用来在手机和电脑上流畅运行大型 ActionScript 3 网页游戏，并让外面的程序能看懂、操作游戏画面。
+基于 `nightly-2026-12-22`，没有特别说明的地方都和原版一样，下面从 “Ruffle” 开始是原版的说明。
+
+| 改了什么 | 在哪里 |
+|---|---|
+| 脚本运行得更快 | `core/src/avm2/`，例如 `memo.rs`、`search.rs`、`optimizer/searches.rs`、`activation/decoder.rs` |
+| 画面在单独的线程里绘制，合并绘制，缓存着色器 | `render/wgpu/src/threaded.rs`、`surface/`、`recycler.rs`、`pipeline_cache.rs` |
+| 素材放在硬盘上，用到时才进内存，几个进程可以共用 | `core/common/src/file_store.rs` |
+| 及时放掉不再用的东西 | `core/src/ephemerons.rs`、`core/src/loader.rs`、`wgpu/`（改过的 wgpu-core 和 wgpu-hal 30.0.2） |
+| 适应屏幕：窗口不超出画面、圆角屏两侧留边、双指缩放、动作补间 | `core/src/windows.rs`、`sides.rs`、`zoom.rs`、`motion.rs` |
+| 用类似 CSS 的选择器查找、查看、点击画面里的元素 | `core/src/inspect.rs`、`inspect/selector.rs`、`inspect/record.rs` |
+
+用到 `wgpu/` 的工程要在自己的 `Cargo.toml` 里写明，Ruffle 自己的程序和测试用的还是原来的：
+
+```toml
+[patch.crates-io]
+wgpu-core = { path = "<这个仓库>/wgpu/wgpu-core" }
+wgpu-hal = { path = "<这个仓库>/wgpu/wgpu-hal" }
+```
+
+跟进原版的更新：
+
+```sh
+git remote add upstream https://github.com/ruffle-rs/ruffle.git
+git fetch upstream tag nightly-<日期> --no-tags
+git merge nightly-<日期>
+```
+
+原版换了 wgpu 的版本时，`wgpu/` 也要换成新版本，再把 “Have wgpu give back memory” 这个提交的改动加上去。
+
+---
+
 <p align="center">
   <a href="https://ruffle.rs"><img alt="Ruffle" src="https://ruffle.rs/logo.svg" /></a>
 </p>
