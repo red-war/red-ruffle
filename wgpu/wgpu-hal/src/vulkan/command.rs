@@ -4,7 +4,11 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
+/// Some drivers allocate memory for each one right away, such as 40 KB on Mali GPUs.
+const ALLOCATION_GRANULARITY: u32 = 2;
+
+/// How many to keep for the next time that an encoder is used.
+const MAX_FREE_COMMAND_BUFFERS: usize = 64;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -49,6 +53,18 @@ impl super::CommandEncoder {
                     index,
                 );
             }
+        }
+    }
+
+    /// Gives back command buffers that aren't used, except for so many.
+    fn free_surplus(&mut self, count: usize) {
+        if self.free.len() > count {
+            unsafe {
+                self.device
+                    .raw
+                    .free_command_buffers(self.raw, &self.free[count..])
+            };
+            self.free.truncate(count);
         }
     }
 
@@ -178,9 +194,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
+        // What's left has not been needed this time. Without this, every encoder would end up with
+        // enough of them for the most complex frame that there has ever been.
+        self.free_surplus(self.free.len() / 2);
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
+        self.free_surplus(MAX_FREE_COMMAND_BUFFERS);
         // Delete framebuffers from the framebuffer cache
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };

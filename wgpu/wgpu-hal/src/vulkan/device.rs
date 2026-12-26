@@ -15,6 +15,10 @@ use parking_lot::{Mutex, RwLock};
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
+/// Textures from this size on have memory of their own. When they shared blocks of memory with others, few
+/// of them were enough to keep a lot of blocks that were mostly empty.
+const MIN_DEDICATED_SIZE: vk::DeviceSize = 128 << 10;
+
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
     ///
@@ -1188,6 +1192,11 @@ impl crate::Device for super::Device {
         })?;
 
         let name = desc.label.unwrap_or("Unlabeled texture");
+        let allocation_scheme = if image.requirements.size >= MIN_DEDICATED_SIZE {
+            gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image.raw)
+        } else {
+            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+        };
 
         let allocation = self
             .mem_allocator
@@ -1201,7 +1210,7 @@ impl crate::Device for super::Device {
                 },
                 location: gpu_allocator::MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                allocation_scheme,
             })
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_image(image.raw, None) };

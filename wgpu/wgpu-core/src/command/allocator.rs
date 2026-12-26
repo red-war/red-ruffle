@@ -16,6 +16,10 @@ pub(crate) struct CommandAllocator {
     free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
 }
 
+/// How many encoders to keep, each with the memory that it has used. There can be a lot more of them
+/// for a moment, such as while a scene is being loaded.
+const MAX_FREE_ENCODERS: usize = 8;
+
 impl CommandAllocator {
     pub(crate) fn new() -> Self {
         Self {
@@ -47,6 +51,11 @@ impl CommandAllocator {
     /// Add `encoder` back to the free pool.
     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
         let mut free_encoders = self.free_encoders.lock();
-        free_encoders.push(encoder);
+        if free_encoders.len() < MAX_FREE_ENCODERS {
+            free_encoders.push(encoder);
+        } else {
+            drop(free_encoders);
+            drop(encoder);
+        }
     }
 }
