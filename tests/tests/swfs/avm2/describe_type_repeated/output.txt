@@ -1,0 +1,17 @@
+true true
+0 mistakes
+10 in the book
+(id=1, places=(x=0),(x=1),(x=2),(x=3),(x=4),(x=5))
+(id=2, places=(x=0),(x=1),(x=2),(x=3),(x=4),(x=5),(x=6),(x=7),(x=8),(x=9),(x=10),(x=11))
+1 2 3
+1 3
+1 0 0
+2 3 2
+2 4 4
+<list>  <group name="a">    <item id="9" kind="x"/>    <item id="8" kind="y"/>  </group>  <group name="b"/>  <group name="c">    <item id="3" kind="x"/>    <item id="4"/>    text  </group></list>
+6 <item id="9" kind="x"/><item id="8" kind="y"/><item id="4"/><item id="5"/><item>words</item><name>a</name>
+4
+z b c
+0 0
+2 <a>  <b/></a><c d="1"/> undefined
+3 1

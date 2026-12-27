@@ -1,4 +1,5 @@
 use crate::avm2::class::Class;
+use crate::avm2::descriptions::Subject;
 use crate::avm2::function::FunctionArgs;
 pub use crate::avm2::globals::flash::utils::get_qualified_class_name;
 pub use crate::avm2::globals::flash::utils::get_qualified_superclass_name;
@@ -15,6 +16,51 @@ use crate::avm2_stub_method_context;
 
 use gc_arena::Gc;
 use ruffle_macros::istr;
+
+fn subject_of<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Subject<'gc> {
+    let value = args.get_value(0);
+    Subject {
+        class: instance_class_describe_type(activation, value),
+        is_static: value
+            .as_object()
+            .is_some_and(|o| o.as_class_object().is_some()),
+        flags: args.get_u32(1),
+    }
+}
+
+/// Implements `avmplus.getSharedDescription`
+pub fn get_shared_description<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let subject = subject_of(activation, args);
+    let script_start = activation.context.update_start;
+    let descriptions = &mut activation.avm2().descriptions;
+    let shared = descriptions.request(subject, script_start);
+    Ok(shared.map_or(Value::Null, |xml| Value::Object(xml.into())))
+}
+
+/// Implements `avmplus.shareDescription`
+pub fn share_description<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    _this: Value<'gc>,
+    args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let subject = subject_of(activation, args);
+    let mc = activation.gc();
+    if let Some(xml) = args
+        .get_value(2)
+        .as_object()
+        .and_then(|o| o.as_xml_object())
+    {
+        activation.avm2().descriptions.keep(subject, xml, mc);
+    }
+    Ok(Value::Undefined)
+}
 
 // Implements `avmplus.describeTypeJSON`
 pub fn describe_type_json<'gc>(

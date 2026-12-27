@@ -526,29 +526,32 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
         let out = XmlListObject::new(activation, Some(self.into()), Some(name.clone()));
 
         // 3. For i = 0 to x.[[Length]]-1,
+        // NOTE: Nobody would ever see the list that [[Get]] returns for each of them, so this has the
+        //       result of [[Append]] without making one.
+        let child_name = handle_input_multiname(name.clone(), activation);
+        let mut found = Vec::new();
+        let mut target = None;
         for child in children.iter_mut() {
             let child = child.get_or_create_xml(activation);
 
             // 3.a. If x[i].[[Class]] == "element",
             if child.node().is_element() {
                 // 3.a.i. Let gq be the result of calling the [[Get]] method of x[i] with argument P
-                let gq = child.get_property_local(name, activation)?;
+                let length = found.len();
+                child.find_children(&child_name, &mut found);
 
                 // 3.a.ii. If gq.[[Length]] > 0, call the [[Append]] method of list with argument gq
-                if let Some(obj) = gq.as_object() {
-                    if let Some(xml) = obj.as_xml_object() {
-                        let length = xml.length().unwrap_or(0);
-                        if length > 0 {
-                            out.append(gq, activation.gc());
-                        }
-                    } else if let Some(list) = obj.as_xml_list_object() {
-                        let length = list.length();
-                        if length > 0 {
-                            out.append(gq, activation.gc());
-                        }
-                    }
+                if found.len() > length {
+                    target = Some(child);
                 }
             }
+        }
+        if let Some(target) = target {
+            let mc = activation.gc();
+            out.set_children(mc, found);
+            let data = Gc::write(mc, out.0);
+            unlock!(data, XmlListObjectData, target_object).set(Some(target.into()));
+            *unlock!(data, XmlListObjectData, target_property).borrow_mut() = Some(child_name);
         }
 
         // 4. Return list
@@ -661,6 +664,18 @@ impl<'gc> TObject<'gc> for XmlListObject<'gc> {
             } else {
                 None
             };
+
+            // NOTE: This is what filters do with each of the elements that they accept. All of the steps
+            //       below would come to the same, except for a child that gets replaced right away.
+            if index >= self.length()
+                && self.target_object().is_none()
+                && self.target_property().is_none()
+                && let Some(xml) = value.as_object().and_then(|x| x.as_xml_object())
+                && xml.node().is_element()
+            {
+                self.append(value, activation.gc());
+                return Ok(());
+            }
 
             // 2.c. If i is greater than or equal to x.[[Length]]
             if index >= self.length() {

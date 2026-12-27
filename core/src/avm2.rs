@@ -2,6 +2,7 @@
 
 use crate::avm2::bytearray::ObjectEncoding;
 use crate::avm2::class::{AllocatorFn, CustomConstructorFn};
+use crate::avm2::descriptions::Descriptions;
 use crate::avm2::e4x::XmlSettings;
 use crate::avm2::error::{
     Error1014Type, make_error_1014, make_error_1027, make_error_1047, make_error_1107,
@@ -40,6 +41,7 @@ mod array;
 pub mod bytearray;
 mod call_stack;
 mod class;
+mod descriptions;
 mod domain;
 mod dynamic_map;
 mod e4x;
@@ -129,6 +131,9 @@ pub struct Avm2<'gc> {
 
     /// The results of methods that don't have to be worked out again.
     memos: Memos<'gc>,
+
+    /// What scripts have found out about types.
+    descriptions: Descriptions<'gc>,
 
     /// The actions before the ones in `UpdateContext::actions_since_timeout_check`.
     earlier_actions: u64,
@@ -228,6 +233,7 @@ impl<'gc> Avm2<'gc> {
             scope_stack: Vec::new(),
             call_stack: GcRefLock::new(mc, CallStack::new().into()),
             memos: Memos::new(),
+            descriptions: Default::default(),
             earlier_actions: 0,
             playerglobals_domain,
             stage_domain,

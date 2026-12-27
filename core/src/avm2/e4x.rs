@@ -390,6 +390,54 @@ impl<'gc> E4XNode<'gc> {
         node
     }
 
+    /// Whether this is still the same as when the given copy has been made of it, by [`Self::deep_copy`].
+    /// It mustn't have become a part of something else either.
+    pub fn is_unchanged_since(self, copy: Self) -> bool {
+        self.parent().is_none() && self.is_same_as_copy(copy)
+    }
+
+    fn is_same_as_copy(self, copy: Self) -> bool {
+        if self.local_name() != copy.local_name()
+            || self.namespace() != copy.namespace()
+            || self.notification().is_some()
+        {
+            return false;
+        }
+
+        let are_same = |nodes: &[Self], copies: &[Self]| {
+            nodes.len() == copies.len()
+                && nodes.iter().zip(copies).all(|(node, copy)| {
+                    node.parent()
+                        .is_some_and(|parent| Self::ptr_eq(parent, self))
+                        && node.is_same_as_copy(*copy)
+                })
+        };
+        match (&*self.kind(), &*copy.kind()) {
+            (E4XNodeKind::Text(a), E4XNodeKind::Text(b))
+            | (E4XNodeKind::CData(a), E4XNodeKind::CData(b))
+            | (E4XNodeKind::Comment(a), E4XNodeKind::Comment(b))
+            | (E4XNodeKind::ProcessingInstruction(a), E4XNodeKind::ProcessingInstruction(b))
+            | (E4XNodeKind::Attribute(a), E4XNodeKind::Attribute(b)) => a == b,
+            (
+                E4XNodeKind::Element {
+                    attributes,
+                    children,
+                    namespaces,
+                },
+                E4XNodeKind::Element {
+                    attributes: copied_attributes,
+                    children: copied_children,
+                    namespaces: copied_namespaces,
+                },
+            ) => {
+                namespaces == copied_namespaces
+                    && are_same(attributes, copied_attributes)
+                    && are_same(children, copied_children)
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the amount of children in this node if this node is of Element kind, otherwise returns [None].
     pub fn length(self) -> Option<usize> {
         if let E4XNodeKind::Element { children, .. } = &*self.kind() {

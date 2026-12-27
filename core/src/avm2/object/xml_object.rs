@@ -81,16 +81,13 @@ impl<'gc> XmlObject<'gc> {
         ))
     }
 
-    fn get_child_list(
-        self,
-        activation: &mut Activation<'_, 'gc>,
-        name: &Multiname<'gc>,
-    ) -> XmlListObject<'gc> {
-        let matched_children = if let E4XNodeKind::Element {
+    /// Adds all children or attributes that have the given name to a list.
+    pub fn find_children(self, name: &Multiname<'gc>, found: &mut Vec<E4XOrXml<'gc>>) {
+        if let E4XNodeKind::Element {
             children,
             attributes,
             ..
-        } = &*self.0.node.get().kind()
+        } = &*self.node().kind()
         {
             let search_children = if name.is_attribute() {
                 attributes
@@ -98,19 +95,20 @@ impl<'gc> XmlObject<'gc> {
                 children
             };
 
-            search_children
+            let matched = search_children
                 .iter()
-                .filter_map(|child| {
-                    if child.matches_name(name) {
-                        Some(E4XOrXml::E4X(*child))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+                .filter(|child| child.matches_name(name));
+            found.extend(matched.map(|child| E4XOrXml::E4X(*child)));
+        }
+    }
+
+    fn get_child_list(
+        self,
+        activation: &mut Activation<'_, 'gc>,
+        name: &Multiname<'gc>,
+    ) -> XmlListObject<'gc> {
+        let mut matched_children = Vec::new();
+        self.find_children(name, &mut matched_children);
 
         // NOTE: avmplus does set the target_dirty flag on the list object if there was at least one child
         //       due to the way avmplus implemented this.

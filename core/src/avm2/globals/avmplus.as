@@ -6,6 +6,10 @@ package avmplus {
 
     internal native function describeTypeJSON(o:*, flags:uint):Object;
 
+    // This is null unless there have been many calls for the same type
+    internal native function getSharedDescription(value:*, flags:uint):XML;
+    internal native function shareDescription(value:*, flags:uint, description:XML):void;
+
     public const HIDE_NSURI_METHODS:uint    = 0x0001;
     public const INCLUDE_BASES:uint         = 0x0002;
     public const INCLUDE_INTERFACES:uint    = 0x0004;
@@ -113,6 +117,11 @@ package avmplus {
     }
 
     public function describeType(value:*, flags:uint):XML {
+        var shared = getSharedDescription(value, flags);
+        if (shared) {
+            return shared;
+        }
+
         var json = describeTypeJSON(value, flags);
         var xml = <type />;
         xml.@name = json.name;
@@ -132,6 +141,7 @@ package avmplus {
             xml.appendChild(factory);
         }
 
+        shareDescription(value, flags, xml);
         return xml;
     }
 }
