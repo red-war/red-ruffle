@@ -139,6 +139,12 @@ where
         Self { pacing, arena }
     }
 
+    /// This matters from the next collection on.
+    pub fn set_pacing(&mut self, pacing: Pacing) {
+        self.pacing = pacing;
+        self.arena.metrics().set_pacing(pacing);
+    }
+
     pub fn mutate<F, T>(&self, f: F) -> T
     where
         F: for<'gc> FnOnce(&'gc Mutation<'gc>, &'gc Root<'gc, R>) -> T,

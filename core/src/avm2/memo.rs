@@ -29,13 +29,15 @@
 //! The implementation is split between this module, which looks after the results, and
 //! `activation::watch`, which looks after the methods while they run.
 
+use crate::avm2::formula::results::{Candidates, OwnResults};
+use crate::avm2::formula::table::{Columns, Row, Table};
 use crate::avm2::globals::effects::Effect;
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::object::{Object, TObject};
 use crate::avm2::value::{Value, ValueKey};
 use fnv::{FnvHashMap, FnvHasher};
 use gc_arena::barrier::unlock;
-use gc_arena::lock::RefLock;
+use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use hashbrown::HashTable;
 use std::cell::Cell;
@@ -71,6 +73,16 @@ pub struct MemoSettings {
 
     /// For how many periods to leave a method alone when its results couldn't be kept.
     pub pause: u32,
+
+    /// How many calls of a method, or elements of a loop, it takes to look for a formula that can be
+    /// used instead, see `avm2::formula`.
+    pub min_calls: u32,
+    pub min_elements: u32,
+
+    /// How many times a loop has to go through a list, and how many elements that must have, to keep
+    /// what's known about these.
+    pub min_passes: u32,
+    pub min_length: u32,
 }
 
 impl Default for MemoSettings {
@@ -81,6 +93,10 @@ impl Default for MemoSettings {
             min_work: 12,
             check_interval: 512,
             pause: 1,
+            min_calls: 100,
+            min_elements: 200,
+            min_passes: 6,
+            min_length: 16,
         }
     }
 }
@@ -98,30 +114,81 @@ impl Part {
     pub fn slot(id: usize) -> Self {
         Self(id as u32)
     }
+
+    fn bit(self) -> u64 {
+        1 << (self.0 % 64)
+    }
+}
+
+/// Something that relies on a part of an object.
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+enum Reader<'gc> {
+    Results(Gc<'gc, Results<'gc>>),
+
+    /// What's known about an element of a list.
+    Row(Gc<'gc, Row<'gc>>),
+
+    /// What small methods return for an object.
+    OwnResults(Gc<'gc, OwnResults<'gc>>),
+}
+
+impl Reader<'_> {
+    /// Whether it still matters if something changes that this relies on.
+    fn is_needed(&self) -> bool {
+        match self {
+            Self::Results(results) => results.is_needed(),
+            Self::Row(row) => row.is_needed(),
+            Self::OwnResults(_) => true,
+        }
+    }
+}
+
+#[derive(Collect)]
+#[collect(no_drop)]
+struct Entry<'gc> {
+    part: Part,
+
+    /// The columns of the row that rely on the part, or which of an object's results.
+    columns: Columns,
+
+    reader: Reader<'gc>,
 }
 
 /// The results that rely on what's in an object.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Readers<'gc> {
-    list: RefLock<Vec<(Part, Gc<'gc, Results<'gc>>)>>,
+    list: RefLock<Vec<Entry<'gc>>>,
+
+    /// Has a bit set for each of the parts in the list, which can be the same one for several.
+    parts: Cell<u64>,
 
     /// Whether this just marks the objects that were created during a certain watch.
     is_marker: bool,
+
+    /// What small methods return for the object itself.
+    own_results: Lock<Option<Gc<'gc, OwnResults<'gc>>>>,
 }
 
+/// The most readers of an object. There are so many of them only if it's shared by many others, and
+/// then it takes too long to find out who knows about it already.
+const MAX_READERS: usize = 2048;
+
 impl<'gc> Readers<'gc> {
-    pub fn new(part: Part, results: Gc<'gc, Results<'gc>>) -> Self {
+    fn new() -> Self {
         Self {
-            list: RefLock::new(vec![(part, results)]),
+            list: RefLock::new(Vec::new()),
+            parts: Cell::new(0),
             is_marker: false,
+            own_results: Lock::new(None),
         }
     }
 
     pub fn marker() -> Self {
         Self {
-            list: RefLock::new(Vec::new()),
             is_marker: true,
+            ..Self::new()
         }
     }
 
@@ -136,37 +203,135 @@ impl<'gc> Readers<'gc> {
         results: Gc<'gc, Results<'gc>>,
         mc: &Mutation<'gc>,
     ) {
+        let readers = Self::of(object, mc);
+        let is_known = |entry: &Entry<'gc>| match entry.reader {
+            Reader::Results(r) => entry.part == part && Gc::ptr_eq(r, results),
+            _ => false,
+        };
+        if !readers.list.borrow().iter().any(is_known) {
+            Self::add(readers, part, 0, Reader::Results(results), mc);
+        }
+    }
+
+    /// Has objects make some columns of a row be forgotten each time that the given parts of them
+    /// change. Returns whether that was possible.
+    pub fn let_row_know(
+        parts: &[(Object<'gc>, Part)],
+        row: Gc<'gc, Row<'gc>>,
+        columns: Columns,
+        mc: &Mutation<'gc>,
+    ) -> bool {
+        Self::let_reader_know(parts, Reader::Row(row), columns, mc)
+    }
+
+    /// The same for some of the results of an object.
+    pub fn let_results_know(
+        parts: &[(Object<'gc>, Part)],
+        results: Gc<'gc, OwnResults<'gc>>,
+        which: Columns,
+        mc: &Mutation<'gc>,
+    ) -> bool {
+        Self::let_reader_know(parts, Reader::OwnResults(results), which, mc)
+    }
+
+    fn let_reader_know(
+        parts: &[(Object<'gc>, Part)],
+        reader: Reader<'gc>,
+        columns: Columns,
+        mc: &Mutation<'gc>,
+    ) -> bool {
+        parts.iter().all(|(object, part)| {
+            let readers = Self::of(*object, mc);
+            let is_known = |entry: &Entry<'gc>| {
+                entry.part == *part
+                    && entry.columns & columns == columns
+                    && match (entry.reader, reader) {
+                        (Reader::Row(a), Reader::Row(b)) => Gc::ptr_eq(a, b),
+                        (Reader::OwnResults(a), Reader::OwnResults(b)) => Gc::ptr_eq(a, b),
+                        _ => false,
+                    }
+            };
+            if readers.parts.get() & part.bit() == 0 || !readers.list.borrow().iter().any(is_known)
+            {
+                Self::add(readers, *part, columns, reader, mc);
+            }
+            readers.list.borrow().len() <= MAX_READERS
+        })
+    }
+
+    #[inline(always)]
+    pub fn own_results(&self) -> Option<Gc<'gc, OwnResults<'gc>>> {
+        self.own_results.get()
+    }
+
+    pub fn own_results_or_new(object: Object<'gc>, mc: &Mutation<'gc>) -> Gc<'gc, OwnResults<'gc>> {
+        let readers = Self::of(object, mc);
+        readers.own_results().unwrap_or_else(|| {
+            let results = Gc::new(mc, OwnResults::new());
+            unlock!(Gc::write(mc, readers), Readers, own_results).set(Some(results));
+            results
+        })
+    }
+
+    fn of(object: Object<'gc>, mc: &Mutation<'gc>) -> Gc<'gc, Self> {
         let object = object.base();
         match object.readers() {
-            Some(readers) if !readers.is_marker() => Self::add(readers, part, results, mc),
-            _ => object.set_readers(Gc::new(mc, Self::new(part, results)), mc),
-        }
-    }
-
-    fn add(this: Gc<'gc, Self>, part: Part, results: Gc<'gc, Results<'gc>>, mc: &Mutation<'gc>) {
-        let is_known =
-            |(p, r): &(Part, Gc<'gc, Results<'gc>>)| *p == part && Gc::ptr_eq(*r, results);
-        if this.list.borrow().iter().any(is_known) {
-            return;
-        }
-
-        let mut list = unlock!(Gc::write(mc, this), Readers, list).borrow_mut();
-        list.retain(|(_, results)| results.is_needed());
-        list.push((part, results));
-    }
-
-    /// Drops the results that rely on the given part of the object.
-    pub fn note_change(this: Gc<'gc, Self>, part: Part, mc: &Mutation<'gc>) {
-        if this.list.borrow().iter().all(|(p, _)| *p != part) {
-            return;
-        }
-
-        let mut list = unlock!(Gc::write(mc, this), Readers, list).borrow_mut();
-        list.retain(|(p, results)| {
-            if *p == part {
-                Results::invalidate(*results, mc);
+            Some(readers) if !readers.is_marker() => readers,
+            _ => {
+                let readers = Gc::new(mc, Self::new());
+                object.set_readers(readers, mc);
+                readers
             }
-            *p != part && results.is_needed()
+        }
+    }
+
+    fn add(
+        this: Gc<'gc, Self>,
+        part: Part,
+        columns: Columns,
+        reader: Reader<'gc>,
+        mc: &Mutation<'gc>,
+    ) {
+        let mut list = unlock!(Gc::write(mc, this), Readers, list).borrow_mut();
+        if list.len() == list.capacity() {
+            list.retain(|entry| entry.reader.is_needed());
+        }
+        list.push(Entry {
+            part,
+            columns,
+            reader,
+        });
+        this.parts.set(this.parts.get() | part.bit());
+    }
+
+    /// Drops everything that relies on the given part of the object.
+    #[inline]
+    pub fn note_change(this: Gc<'gc, Self>, part: Part, mc: &Mutation<'gc>) {
+        if this.parts.get() & part.bit() != 0 {
+            Self::note_probable_change(this, part, mc);
+        }
+    }
+
+    fn note_probable_change(this: Gc<'gc, Self>, part: Part, mc: &Mutation<'gc>) {
+        let mut has_results = false;
+        for entry in this.list.borrow().iter().filter(|e| e.part == part) {
+            match entry.reader {
+                Reader::Results(_) => has_results = true,
+                Reader::Row(row) => row.forget(entry.columns),
+                Reader::OwnResults(results) => results.forget(entry.columns),
+            }
+        }
+        if !has_results {
+            return;
+        }
+
+        let mut list = unlock!(Gc::write(mc, this), Readers, list).borrow_mut();
+        list.retain(|entry| match entry.reader {
+            Reader::Results(results) if entry.part == part => {
+                Results::invalidate(results, mc);
+                false
+            }
+            reader => reader.is_needed(),
         });
     }
 }
@@ -606,12 +771,22 @@ pub struct Memos<'gc> {
     /// Set while a method is being run to check its result.
     pub is_checking: bool,
 
+    /// How many formulas and lists there have been since the last check of one.
+    pub unchecked_formulas: u32,
+    pub unchecked_lists: u32,
+
     /// The current period. 0 means that no results are kept at all.
     period: u32,
     frames: u32,
 
     /// The methods that there are results for.
     methods: Vec<Method<'gc>>,
+
+    /// What's known about the elements of lists.
+    tables: Vec<Gc<'gc, Table<'gc>>>,
+
+    /// The small methods that could be worth it to keep results of.
+    pub candidates: Candidates,
 
     /// What native functions do, by their addresses.
     #[collect(require_static)]
@@ -625,9 +800,13 @@ impl<'gc> Memos<'gc> {
             statistics: Default::default(),
             watcher: None,
             is_checking: false,
+            unchecked_formulas: 0,
+            unchecked_lists: 0,
             period: 1,
             frames: 0,
             methods: Vec::new(),
+            tables: Vec::new(),
+            candidates: Candidates::new(),
             effects: Default::default(),
         }
     }
@@ -679,6 +858,12 @@ impl<'gc> Memos<'gc> {
         method.memo_or_init(mc)
     }
 
+    pub fn note_table_use(&mut self, table: Gc<'gc, Table<'gc>>) {
+        if table.note_use(self.period) {
+            self.tables.push(table);
+        }
+    }
+
     /// Drops the results that haven't been of much use lately.
     pub fn end_frame(&mut self, mc: &Mutation<'gc>) {
         self.frames += 1;
@@ -702,6 +887,10 @@ impl<'gc> Memos<'gc> {
             is_kept
         });
         self.methods = methods;
+
+        let since = self.period - 1;
+        self.tables
+            .retain(|table| Table::drop_unused(*table, since, mc));
     }
 }
 

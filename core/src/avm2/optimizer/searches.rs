@@ -1,4 +1,5 @@
 use crate::avm2::Class;
+use crate::avm2::formula::Loop;
 use crate::avm2::op::Op;
 use crate::avm2::search::{Indexing, Search, Wanted};
 use crate::avm2::value::Value;
@@ -27,8 +28,27 @@ pub fn find_searches<'gc>(mc: &Mutation<'gc>, code: &mut [Op<'gc>]) {
         if let Some(search) = find_search(code, i) {
             let search = Gc::new(mc, search);
             code[i] = Op::HasNext2Where { search };
+        } else if let Some(in_loop) = find_loop(code, i) {
+            let in_loop = Gc::new(mc, in_loop);
+            code[i] = Op::HasNext2Unless { in_loop };
         }
     }
+}
+
+/// Finds loops over all elements of something. Whether the body does nothing with
+/// some of these gets found out later, see `avm2::formula`.
+fn find_loop<'gc>(code: &[Op<'gc>], header: usize) -> Option<Loop<'gc>> {
+    let Op::HasNext2 {
+        object_register,
+        index_register,
+    } = code[header]
+    else {
+        return None;
+    };
+    let Op::IfTrue { offset: body } = *code.get(header + 1)? else {
+        return None;
+    };
+    Some(Loop::new(object_register, index_register, header, body))
 }
 
 /// What there is on the stack while the body gets to its first condition.

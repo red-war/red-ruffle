@@ -1308,6 +1308,16 @@ impl<'gc> Value<'gc> {
             return native_method(activation, *self, arguments);
         }
 
+        let finding = full_method.method.finding();
+        if finding.is_due() && !activation.avm2().memos.is_watching() {
+            if let Some(value) = finding.own_slot(*self) {
+                return Ok(value);
+            }
+            if let Some(result) = activation.work_out(full_method, *self, arguments) {
+                return Ok(result);
+            }
+        }
+
         // Execute immediately if this method doesn't require binding
         if !full_method.method.needs_arguments_object() {
             return exec(

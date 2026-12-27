@@ -64,6 +64,11 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// Where a key was in the last map that it has been looked up in, see `DynamicMap::get_from`.
+#[derive(Clone, Default, Debug, Collect)]
+#[collect(require_static)]
+pub struct Place(Cell<u32>);
+
 /// A HashMap designed for dynamic properties on an object.
 ///
 /// Every object has one of these, but most of them don't have any dynamic properties. So this only
@@ -121,6 +126,22 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         let table = &self.0.as_ref()?.table;
 
         table.find(hash_key(key), |(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// Like `get`, but first looks where another map had this key. Those that have been filled in the
+    /// same way have it at the same place, so there's often no need to search for it.
+    #[inline]
+    pub fn get_from(&self, place: &Place, key: &K) -> Option<&DynamicProperty<V>> {
+        let table = &self.0.as_ref()?.table;
+        if let Some((k, v)) = table.get_bucket(place.0.get() as usize)
+            && k == key
+        {
+            return Some(v);
+        }
+
+        let index = table.find_bucket_index(hash_key(key), |(k, _)| k == key)?;
+        place.0.set(index as u32);
+        table.get_bucket(index).map(|(_, v)| v)
     }
 
     pub fn contains_key(&self, key: &K) -> bool {

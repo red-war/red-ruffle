@@ -1,0 +1,12 @@
+operators: 44976 checks, 0 mistakes
+functions: 5704 checks, 0 mistakes
+errors: 1210 checks, 0 mistakes
+secrets: 2404 checks, 0 mistakes
+overridden methods: 100 checks, 0 mistakes
+ways: 80 checks, 0 mistakes
+prototypes: 36 checks, 0 mistakes
+battle: 800 checks, 0 mistakes
+registers: 600 checks, 0 mistakes
+arrays: 65 checks, 0 mistakes
+static variables: 121 checks, 0 mistakes
+effects: 305 checks, 0 mistakes

@@ -416,23 +416,29 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn note_contents_read(&mut self, object: Object<'gc>) -> Result<(), Refusal> {
         let mut next = Some(object);
         while let Some(object) = next {
-            match object {
-                Object::ArrayObject(_)
-                | Object::ClassObject(_)
-                | Object::DictionaryObject(_)
-                | Object::FunctionObject(_)
-                | Object::ScriptObject(_)
-                | Object::VectorObject(_) => self.note_read(object, Part::CONTENTS),
-
-                // Nobody gets to know when one of these changes
-                Object::ByteArrayObject(_) if self.is_created(object) => {}
-                _ => return Err("reads from a special object"),
-            }
-
+            self.note_own_contents_read(object)?;
             next = object.proto();
         }
 
         Ok(())
+    }
+
+    fn note_own_contents_read(&mut self, object: Object<'gc>) -> Result<(), Refusal> {
+        match object {
+            Object::ArrayObject(_)
+            | Object::ClassObject(_)
+            | Object::DictionaryObject(_)
+            | Object::FunctionObject(_)
+            | Object::ScriptObject(_)
+            | Object::VectorObject(_) => {
+                self.note_read(object, Part::CONTENTS);
+                Ok(())
+            }
+
+            // Nobody gets to know when one of these changes
+            Object::ByteArrayObject(_) if self.is_created(object) => Ok(()),
+            _ => Err("reads from a special object"),
+        }
     }
 
     fn note_property_read(
@@ -456,6 +462,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             // Methods are looked at when they are called
             (Some(Property::Virtual { get: Some(_), .. }), _) => Ok(()),
             (Some(Property::Method { .. }), _) if is_call => Ok(()),
+            // Binding it always leads to the same function. That's not what happens for XML objects
+            (Some(Property::Method { .. }), Value::Object(object))
+                if object.as_xml_object().is_none() && object.as_xml_list_object().is_none() =>
+            {
+                Ok(())
+            }
             (Some(_), _) => Err("binds a method, or reads what can't be read"),
             (None, Value::Object(object)) => self.note_contents_read(object),
             (None, _) => match value.proto(self) {
@@ -552,16 +564,22 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         };
 
         match self.context.avm2.memos.effect_of(native_method) {
-            Some(Effect::Nothing | Effect::Creates) => {
+            Some(Effect::Nothing | Effect::Random | Effect::Creates) => {
                 if args.iter().all(|arg| arg.is_primitive()) {
                     Ok(())
                 } else {
                     Err("gives an object to a native function")
                 }
             }
-            Some(Effect::ReadsReceiver) if args.iter().any(is_xml) => Err("compares XML"),
+            Some(Effect::ReadsReceiver | Effect::ReadsOnlyReceiver) if args.iter().any(is_xml) => {
+                Err("compares XML")
+            }
             Some(Effect::ReadsReceiver) => match receiver {
                 Value::Object(object) => self.note_contents_read(object),
+                _ => Ok(()),
+            },
+            Some(Effect::ReadsOnlyReceiver) => match receiver {
+                Value::Object(object) => self.note_own_contents_read(object),
                 _ => Ok(()),
             },
             Some(Effect::Copies) => {
@@ -691,6 +709,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             | Op::Divide
             | Op::Dup
             | Op::GetLocal { .. }
+            | Op::GetSlotOfLocal { .. }
             | Op::GetOuterScope { .. }
             | Op::GetScopeObject { .. }
             | Op::GreaterEquals
@@ -793,7 +812,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             | Op::GetPropertyFast { multiname }
             | Op::GetPropertySlow { multiname } => self.check_get_property(multiname, 0, false),
             Op::GetSlot { index } => self.check_get_slot(*index, 0),
-            Op::GetScriptGlobals { script } if script.is_initialized() => Ok(()),
+            Op::GetScriptGlobals { script } | Op::GetSlotOfGlobals { script, .. }
+                if script.is_initialized() =>
+            {
+                Ok(())
+            }
             Op::FindDef { multiname } => match self.domain().get_defining_script(multiname) {
                 Some((_, script)) if script.is_initialized() => Ok(()),
                 _ => Err("initializes a script"),
@@ -811,6 +834,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 let value = self.stack.value_at(search.object_register as usize);
                 self.check_enumeration(value)
             }
+            Op::HasNext2Unless { in_loop } => {
+                let value = self.stack.value_at(in_loop.object_register as usize);
+                self.check_enumeration(value)
+            }
             Op::In => self.check_enumeration(self.stack.peek(0)),
 
             Op::DeleteProperty { multiname } => self.check_set_property(multiname, 0),
@@ -825,7 +852,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 }
             }
 
-            Op::GetScriptGlobals { .. } => Err("initializes a script"),
+            Op::GetScriptGlobals { .. } | Op::GetSlotOfGlobals { .. } => {
+                Err("initializes a script")
+            }
             Op::Bkpt
             | Op::BkptLine { .. }
             | Op::CallSuper { .. }

@@ -54,20 +54,27 @@ impl<'gc> Stack<'gc> {
     /// current stack pointer. Stack frames obtained from this method must be
     /// properly disposed of by using the `dispose_stack_frame` method.
     pub fn get_frame(&self, frame_size: usize) -> StackFrame<'_, 'gc> {
-        // Create the stack frame
+        let frame = self.get_used_frame(frame_size);
+
+        // Ensure the StackFrame returned to the caller does not have any
+        // old values on it, as these may contain Gc pointers that have already
+        // been collected.
+        for value in frame.data {
+            value.set(Value::Undefined);
+        }
+
+        frame
+    }
+
+    /// Like `get_frame`, but there can be any old values on it. Values must only be read from it
+    /// after they have been written.
+    pub fn get_used_frame(&self, frame_size: usize) -> StackFrame<'_, 'gc> {
         let stack_data = &self.0.stack;
         let stack_pointer = &self.0.stack_pointer;
 
         let subslice = &stack_data[stack_pointer.get()..stack_pointer.get() + frame_size];
 
         stack_pointer.set(stack_pointer.get() + frame_size);
-
-        // Ensure the StackFrame returned to the caller does not have any
-        // old values on it, as these may contain Gc pointers that have already
-        // been collected.
-        for value in subslice {
-            value.set(Value::Undefined);
-        }
 
         StackFrame::for_data(subslice)
     }
@@ -107,6 +114,22 @@ fn read<'gc>(cell: &Cell<Value<'gc>>) -> Value<'gc> {
     }
 }
 
+/// Does the same as `Cell::set`, but always writes the value in two halves.
+///
+/// The compiler leaves out what's unused otherwise, such as most of a `bool`. That's no problem in
+/// itself, but the one who reads the value next has to wait then, just like above.
+#[inline(always)]
+fn write<'gc>(cell: &Cell<Value<'gc>>, value: Value<'gc>) {
+    let target = cell.as_ptr().cast::<MaybeUninit<u64>>();
+    // SAFETY: This is as large as a value, and has the same alignment. There are no references to what's
+    // in the cell. The accesses are only volatile to have the compiler do them like this.
+    unsafe {
+        let halves = std::mem::transmute::<Value<'gc>, [MaybeUninit<u64>; 2]>(value);
+        target.write_volatile(halves[0]);
+        target.add(1).write_volatile(halves[1]);
+    }
+}
+
 /// A stack frame for a particular method. Despite its name, this stores both
 /// method locals and method stack.
 pub struct StackFrame<'a, 'gc> {
@@ -132,7 +155,7 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
     /// Push a value onto the operand stack.
     #[inline(always)]
     pub fn push(&self, value: Value<'gc>) {
-        self.entry(self.stack_pointer.get()).set(value);
+        write(self.entry(self.stack_pointer.get()), value);
         self.stack_pointer.set(self.stack_pointer.get() + 1);
     }
 
@@ -170,7 +193,7 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
 
     #[inline(always)]
     pub fn set_value_at(&self, index: usize, value: Value<'gc>) {
-        self.entry(index).set(value);
+        write(self.entry(index), value);
     }
 
     #[inline(always)]

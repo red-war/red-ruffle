@@ -2248,7 +2248,10 @@ fn abstract_interpret_ops<'gc>(
             | Op::CoerceUSwapPop
             | Op::ConstructSlot { .. }
             | Op::GetScriptGlobals { .. }
+            | Op::GetSlotOfGlobals { .. }
+            | Op::GetSlotOfLocal { .. }
             | Op::HasNext2Where { .. }
+            | Op::HasNext2Unless { .. }
             | Op::PopJump { .. }
             | Op::SetSlotCoerceI { .. }
             | Op::SetSlotNoCoerce { .. } => unreachable!("Custom ops should not be encountered"),

@@ -458,6 +458,16 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         bound_superclass_object.call_init(receiver, args, self)
     }
 
+    /// All of the local registers of this activation's method.
+    pub fn registers(&self, method: Method<'gc>) -> &'a [Cell<Value<'gc>>] {
+        self.stack.values(0..method.num_locals())
+    }
+
+    /// The scopes that this activation's method has got from outside.
+    pub fn outer_scope(&self) -> ScopeChain<'gc> {
+        self.outer
+    }
+
     /// Retrieve a local register.
     pub fn local_register(&mut self, id: u32) -> Value<'gc> {
         // Verification guarantees that this points to a local register
@@ -714,6 +724,24 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
                 Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
                 Op::GetSlot { index } => self.op_get_slot(*index),
+                // These are watched one by one
+                Op::GetSlotOfGlobals { script, .. } if IS_WATCHED => {
+                    self.op_get_script_globals(*script)
+                }
+                Op::GetSlotOfLocal { local, .. } if IS_WATCHED => self.op_get_local(*local),
+                Op::GetSlotOfGlobals { script, index } => {
+                    ip += 1;
+                    let globals = script.globals(self.context);
+                    globals.map(|globals| {
+                        let value = globals.get_slot(*index as usize);
+                        self.put::<false>(value, opcodes, &mut ip);
+                    })
+                }
+                Op::GetSlotOfLocal { local, index } => {
+                    ip += 1;
+                    let object = self.local_register(*local);
+                    self.get_slots(object, *index as usize, opcodes, &mut ip)
+                }
                 Op::SetSlot { index } => self.op_set_slot(*index),
                 Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
                 Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
@@ -853,6 +881,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                         self.skip_elements(*search);
                     }
                     self.op_has_next_2(search.object_register, search.index_register)
+                        .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip))
+                }
+                Op::HasNext2Unless { in_loop } => {
+                    if !IS_WATCHED && in_loop.is_due() {
+                        self.skip_by_formula(method, *in_loop);
+                    }
+                    self.op_has_next_2(in_loop.object_register, in_loop.index_register)
                         .and_then(|c| self.put_condition::<IS_WATCHED>(c, opcodes, &mut ip))
                 }
                 Op::NextName => self.op_next_name(),
@@ -1009,6 +1044,43 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             *ip + 1
         };
         Ok(())
+    }
+
+    /// Gets a slot of an object, along with the slots of what's in there if that's what comes next.
+    /// Then goes on like `put` or `put_condition`.
+    #[inline(always)]
+    fn get_slots(
+        &mut self,
+        mut object: Value<'gc>,
+        mut index: usize,
+        opcodes: &[Op<'gc>],
+        ip: &mut usize,
+    ) -> Result<(), Error<'gc>> {
+        let value = loop {
+            let Value::Object(o) = object else {
+                object.null_check(self, None)?;
+                unreachable!("Cannot get_slot on primitive");
+            };
+            let value = o.get_slot(index);
+            match opcodes[*ip] {
+                Op::GetSlot { index: next } => {
+                    object = value;
+                    index = next;
+                    *ip += 1;
+                }
+                _ => break value,
+            }
+        };
+
+        match opcodes[*ip] {
+            Op::IfTrue { .. } | Op::IfFalse { .. } => {
+                self.put_condition::<false>(value.coerce_to_boolean(), opcodes, ip)
+            }
+            _ => {
+                self.put::<false>(value, opcodes, ip);
+                Ok(())
+            }
+        }
     }
 
     /// If a local exception handler exists for the error, use it to handle

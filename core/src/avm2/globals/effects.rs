@@ -9,8 +9,15 @@ pub enum Effect {
     /// (The receiver can also be the class that a static function belongs to.)
     Nothing,
 
+    /// The only difference to `Nothing` is that the result is a random number. These functions know
+    /// about being watched, see `Avm2::fixed_random_number`.
+    Random,
+
     /// Reads the contents of the receiver. Objects given as arguments are only compared.
     ReadsReceiver,
+
+    /// Like `ReadsReceiver`, but without looking into the prototypes for what isn't there.
+    ReadsOnlyReceiver,
 
     /// Reads the contents of the receiver and the arguments, and returns a new object.
     Copies,
@@ -26,7 +33,6 @@ pub enum Effect {
     SortsReceiver,
 }
 
-// The random numbers know about being watched, see `Avm2::fixed_random_number`.
 const NOTHING: &[&str] = &[
     "class::get_prototype",
     "int::to_exponential",
@@ -49,7 +55,6 @@ const NOTHING: &[&str] = &[
     "math::max",
     "math::min",
     "math::pow",
-    "math::random",
     "math::round",
     "math::sin",
     "math::sqrt",
@@ -68,7 +73,6 @@ const NOTHING: &[&str] = &[
     "number::max",
     "number::min",
     "number::pow",
-    "number::random",
     "number::round",
     "number::sin",
     "number::sqrt",
@@ -97,28 +101,33 @@ const NOTHING: &[&str] = &[
     "uint::value_of",
 ];
 
+const RANDOM: &[&str] = &["math::random", "number::random"];
+
 const READS_RECEIVER: &[&str] = &[
     "array::_index_of",
     "array::_last_index_of",
+    "vector_double::index_of",
+    "vector_double::last_index_of",
+    "vector_int::index_of",
+    "vector_int::last_index_of",
+    "vector_object::index_of",
+    "vector_object::last_index_of",
+    "vector_uint::index_of",
+    "vector_uint::last_index_of",
+];
+
+const READS_ONLY_RECEIVER: &[&str] = &[
     "array::get_length",
     "object::has_own_property",
     "object::property_is_enumerable",
     "vector_double::get_fixed",
     "vector_double::get_length",
-    "vector_double::index_of",
-    "vector_double::last_index_of",
     "vector_int::get_fixed",
     "vector_int::get_length",
-    "vector_int::index_of",
-    "vector_int::last_index_of",
     "vector_object::get_fixed",
     "vector_object::get_length",
-    "vector_object::index_of",
-    "vector_object::last_index_of",
     "vector_uint::get_fixed",
     "vector_uint::get_length",
-    "vector_uint::index_of",
-    "vector_uint::last_index_of",
 ];
 
 const COPIES: &[&str] = &[
@@ -224,7 +233,9 @@ pub fn known_effects(
 ) -> FnvHashMap<usize, Effect> {
     let effects: FnvHashMap<&str, Effect> = [
         (NOTHING, Effect::Nothing),
+        (RANDOM, Effect::Random),
         (READS_RECEIVER, Effect::ReadsReceiver),
+        (READS_ONLY_RECEIVER, Effect::ReadsOnlyReceiver),
         (COPIES, Effect::Copies),
         (CREATES, Effect::Creates),
         (CHANGES_RECEIVER, Effect::ChangesReceiver),

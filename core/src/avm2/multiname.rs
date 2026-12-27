@@ -1,6 +1,7 @@
 use crate::avm2::Error;
 use crate::avm2::QName;
 use crate::avm2::activation::Activation;
+use crate::avm2::dynamic_map::Place;
 use crate::avm2::error::{make_error_1032, make_error_1080, make_error_1107};
 use crate::avm2::namespace::Namespace;
 use crate::avm2::property::Property;
@@ -110,6 +111,9 @@ pub struct Multiname<'gc> {
 
     #[collect(require_static)]
     trait_cache: TraitCache,
+
+    /// Where dynamic properties with this name can probably be found.
+    place: Place,
 }
 
 /// The trait that a multiname has led to in the vtable that it was looked up in most recently, by
@@ -139,6 +143,10 @@ impl<'gc> Multiname<'gc> {
 
     pub fn cache_trait(&self, vtable_id: u32, property: Option<Property>) {
         self.trait_cache.0.set((vtable_id, property));
+    }
+
+    pub fn place(&self) -> &Place {
+        &self.place
     }
 
     #[inline(always)]
@@ -253,6 +261,7 @@ impl<'gc> Multiname<'gc> {
                     param: None,
                     flags: MultinameFlags::IS_QNAME,
                     trait_cache: Default::default(),
+                    place: Default::default(),
                 }
             }
             AbcMultiname::RTQName { name } | AbcMultiname::RTQNameA { name } => Self {
@@ -263,6 +272,7 @@ impl<'gc> Multiname<'gc> {
                 param: None,
                 flags: MultinameFlags::HAS_LAZY_NS | MultinameFlags::IS_QNAME,
                 trait_cache: Default::default(),
+                place: Default::default(),
             },
             AbcMultiname::RTQNameL | AbcMultiname::RTQNameLA => Self {
                 ns: NamespaceSet::multiple(vec![], mc),
@@ -272,6 +282,7 @@ impl<'gc> Multiname<'gc> {
                     | MultinameFlags::HAS_LAZY_NAME
                     | MultinameFlags::IS_QNAME,
                 trait_cache: Default::default(),
+                place: Default::default(),
             },
             AbcMultiname::Multiname {
                 namespace_set,
@@ -288,6 +299,7 @@ impl<'gc> Multiname<'gc> {
                 param: None,
                 flags: MultinameFlags::HAS_MULTIPLE_NS,
                 trait_cache: Default::default(),
+                place: Default::default(),
             },
             AbcMultiname::MultinameL { namespace_set }
             | AbcMultiname::MultinameLA { namespace_set } => Self {
@@ -296,6 +308,7 @@ impl<'gc> Multiname<'gc> {
                 param: None,
                 flags: MultinameFlags::HAS_LAZY_NAME | MultinameFlags::HAS_MULTIPLE_NS,
                 trait_cache: Default::default(),
+                place: Default::default(),
             },
             AbcMultiname::TypeName {
                 base_type,
@@ -373,6 +386,7 @@ impl<'gc> Multiname<'gc> {
             param: self.param,
             flags: self.flags & !(MultinameFlags::HAS_LAZY_NS | MultinameFlags::HAS_LAZY_NAME),
             trait_cache: Default::default(),
+            place: Default::default(),
         })
     }
 
@@ -384,6 +398,7 @@ impl<'gc> Multiname<'gc> {
             param: self.param,
             flags: self.flags & !MultinameFlags::HAS_LAZY_NAME,
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 
@@ -395,6 +410,7 @@ impl<'gc> Multiname<'gc> {
             param: None,
             flags: Default::default(),
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 
@@ -406,6 +422,7 @@ impl<'gc> Multiname<'gc> {
             param: None,
             flags: MultinameFlags::ATTRIBUTE,
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 
@@ -416,6 +433,7 @@ impl<'gc> Multiname<'gc> {
             param: None,
             flags: Default::default(),
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 
@@ -427,6 +445,7 @@ impl<'gc> Multiname<'gc> {
             param: None,
             flags: MultinameFlags::ATTRIBUTE,
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 
@@ -601,6 +620,7 @@ impl<'gc> From<QName<'gc>> for Multiname<'gc> {
             param: None,
             flags: Default::default(),
             trait_cache: Default::default(),
+            place: Default::default(),
         }
     }
 }

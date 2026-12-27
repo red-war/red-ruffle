@@ -150,7 +150,7 @@ pub use crate::avm2::object::responder_object::{
 };
 pub use crate::avm2::object::script_object::{
     ScriptObject, ScriptObjectData, ScriptObjectHandle, ScriptObjectWeak, ScriptObjectWrapper,
-    get_dynamic_property, scriptobject_allocator,
+    get_dynamic_property, maybe_int_property, scriptobject_allocator,
 };
 pub use crate::avm2::object::security_domain_object::{
     SecurityDomainObject, SecurityDomainObjectWeak,
@@ -294,8 +294,6 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
     /// ScriptObject, this returns `None`.
     #[no_dynamic]
     fn get_dynamic_property(self, local_name: AvmString<'gc>) -> Option<Value<'gc>> {
-        use crate::avm2::object::script_object::maybe_int_property;
-
         // See the comment in script_object::get_dynamic_property
         let key = maybe_int_property(local_name);
 
@@ -344,8 +342,6 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
         value: Value<'gc>,
         mc: &Mutation<'gc>,
     ) {
-        use crate::avm2::object::script_object::maybe_int_property;
-
         let base = self.base();
         assert!(!base.is_sealed());
 
@@ -407,8 +403,6 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
     /// sealed objects don't have dynamic properties to delete anyway.
     #[no_dynamic]
     fn delete_dynamic_property(self, name: AvmString<'gc>, mc: &Mutation<'gc>) {
-        use crate::avm2::object::script_object::maybe_int_property;
-
         let base = self.base();
         assert!(!base.is_sealed());
 

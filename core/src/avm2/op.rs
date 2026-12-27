@@ -1,4 +1,5 @@
 use crate::avm2::class::Class;
+use crate::avm2::formula::Loop;
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::multiname::Multiname;
 use crate::avm2::namespace::Namespace;
@@ -181,6 +182,18 @@ pub enum Op<'gc> {
         // note: 0-indexed, as opposed to FP.
         index: usize,
     },
+    /// Does the same as `GetScriptGlobals` along with the `GetSlot` that comes
+    /// after it, which is skipped.
+    GetSlotOfGlobals {
+        script: Script<'gc>,
+        index: u32,
+    },
+    /// Does the same as `GetLocal` along with the `GetSlot` that comes after it,
+    /// which is skipped.
+    GetSlotOfLocal {
+        local: u32,
+        index: u32,
+    },
     GetSuper {
         multiname: Gc<'gc, Multiname<'gc>>,
     },
@@ -195,6 +208,11 @@ pub enum Op<'gc> {
     /// anything with.
     HasNext2Where {
         search: Gc<'gc, Search<'gc>>,
+    },
+    /// Does the same as `HasNext2Where`, but finds out while the loop is
+    /// running which elements that are.
+    HasNext2Unless {
+        in_loop: Gc<'gc, Loop<'gc>>,
     },
     IfFalse {
         offset: usize,

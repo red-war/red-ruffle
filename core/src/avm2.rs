@@ -48,6 +48,7 @@ pub mod error_messages;
 mod events;
 mod filters;
 mod flv;
+mod formula;
 mod function;
 pub mod globals;
 mod index;

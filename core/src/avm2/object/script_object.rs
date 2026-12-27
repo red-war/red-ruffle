@@ -330,7 +330,7 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         true
     }
 
-    fn index_key(self, index: ArrayIndex) -> Option<DynamicKey<'gc>> {
+    pub fn index_key(self, index: ArrayIndex) -> Option<DynamicKey<'gc>> {
         let index = index.as_usize() as u32;
         (index <= MAX_U28 && !self.vtable().has_index_traits()).then_some(DynamicKey::Uint(index))
     }
@@ -523,7 +523,7 @@ pub fn get_dynamic_property<'gc>(
     let key = maybe_int_property(local_name);
 
     if let Some(values) = local_values {
-        let value = values.get(&key);
+        let value = values.get_from(multiname.place(), &key);
 
         if let Some(value) = value {
             return Ok(Some(value.value));

@@ -6,6 +6,7 @@ use crate::avm2::class::Class;
 use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
+use crate::avm2::formula::{Finding, Formula};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::memo::{Decoder, Memo, Shortcut, Trial};
 use crate::avm2::object::{ClassObject, FunctionObject};
@@ -14,7 +15,7 @@ use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
-use gc_arena::barrier::{Write, unlock};
+use gc_arena::barrier::{Write, field, unlock};
 use gc_arena::lock::{Lock, OnceLock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
@@ -141,6 +142,9 @@ struct MethodData<'gc> {
     /// Whether it's worth it to keep results of this method, and those that are kept.
     trial: Trial,
     memo: Lock<Option<Gc<'gc, Memo<'gc>>>>,
+
+    /// The formula of this method, if there's one.
+    finding: Finding<'gc>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -286,6 +290,7 @@ impl<'gc> Method<'gc> {
                 bound_methods: Default::default(),
                 trial,
                 memo: Lock::new(None),
+                finding: Finding::new(),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -366,6 +371,14 @@ impl<'gc> Method<'gc> {
                 Ok(())
             }
             MethodKind::Bytecode { .. } | MethodKind::Native { .. } => Ok(()),
+        }
+    }
+
+    /// Whether this is made of instructions that have been verified already.
+    pub fn is_verified(self) -> bool {
+        match &self.0.method_kind {
+            MethodKind::Bytecode { verified_info } => verified_info.get().is_some(),
+            MethodKind::Native { .. } => false,
         }
     }
 
@@ -565,6 +578,19 @@ impl<'gc> Method<'gc> {
             unlock!(Gc::write(mc, self.0), MethodData, memo).set(Some(memo));
             memo
         })
+    }
+
+    #[inline(always)]
+    pub fn finding(&self) -> &Finding<'gc> {
+        &self.0.finding
+    }
+
+    pub fn formula(self) -> Option<Gc<'gc, Formula<'gc>>> {
+        self.0.finding.formula()
+    }
+
+    pub fn set_formula(self, formula: Gc<'gc, Formula<'gc>>, mc: &Mutation<'gc>) {
+        Finding::set_formula(field!(Gc::write(mc, self.0), MethodData, finding), formula);
     }
 
     pub fn is_function(self) -> bool {

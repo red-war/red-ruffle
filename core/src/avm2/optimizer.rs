@@ -1,6 +1,7 @@
 mod blocks;
 mod dce;
 mod dse;
+mod fusion;
 mod nop_remover;
 mod peephole;
 mod searches;
@@ -72,6 +73,7 @@ pub fn optimize<'gc>(
 
     if activation.avm2().optimizer_settings().early_binding_enabled {
         searches::find_searches(activation.gc(), code);
+        fusion::fuse_ops(code);
     }
 
     Ok(())

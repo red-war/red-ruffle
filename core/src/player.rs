@@ -339,6 +339,12 @@ const GC_PACING: Pacing = Pacing {
     ..Pacing::DEFAULT
 };
 
+/// Waits for more unused objects before each collection, which takes less time and more memory.
+const BUSY_GC_PACING: Pacing = Pacing {
+    sleep_factor: 0.5,
+    ..GC_PACING
+};
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RunState {
     Playing,
@@ -2775,6 +2781,13 @@ impl Player {
             arena.metrics().adjust_debt(STEP);
             arena.collect_debt();
         }
+    }
+
+    /// To be called when the movie begins or stops being too slow for its frame rate. Garbage collections
+    /// are rarer as long as it is.
+    pub fn set_busy(&mut self, is_busy: bool) {
+        let pacing = if is_busy { BUSY_GC_PACING } else { GC_PACING };
+        self.gc_arena.borrow_mut().set_pacing(pacing);
     }
 
     /// Collects all garbage at once. This can take a while.

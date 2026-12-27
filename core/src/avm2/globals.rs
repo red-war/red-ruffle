@@ -26,7 +26,7 @@ mod function;
 pub mod global_scope;
 mod int;
 mod json;
-mod math;
+pub mod math;
 mod namespace;
 mod null;
 mod number;

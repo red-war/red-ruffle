@@ -5,7 +5,7 @@
 
 | 改了什么 | 在哪里 |
 |---|---|
-| 脚本运行得更快 | `core/src/avm2/`，例如 `memo.rs`、`search.rs`、`optimizer/searches.rs`、`activation/decoder.rs` |
+| 脚本运行得更快 | `core/src/avm2/`，例如 `formula.rs`、`memo.rs`、`search.rs`、`optimizer/`、`activation/decoder.rs` |
 | 画面在单独的线程里绘制，合并绘制，缓存着色器 | `render/wgpu/src/threaded.rs`、`surface/`、`recycler.rs`、`pipeline_cache.rs` |
 | 素材放在硬盘上，用到时才进内存，几个进程可以共用 | `core/common/src/file_store.rs` |
 | 及时放掉不再用的东西 | `core/src/ephemerons.rs`、`core/src/loader.rs`、`wgpu/`（改过的 wgpu-core 和 wgpu-hal 30.0.2） |
