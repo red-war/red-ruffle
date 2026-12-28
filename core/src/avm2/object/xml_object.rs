@@ -95,6 +95,19 @@ impl<'gc> XmlObject<'gc> {
                 children
             };
 
+            // children() asks for every child, often once per iteration of a loop. Build its
+            // snapshot in one allocation. A wildcard QName still needs matches_name below.
+            if name.is_any_name() && !name.is_qname() {
+                let attribute = name.is_attribute();
+                found.reserve(search_children.len());
+                for &child in search_children {
+                    if child.is_attribute() == attribute {
+                        found.push(E4XOrXml::E4X(child));
+                    }
+                }
+                return;
+            }
+
             let matched = search_children
                 .iter()
                 .filter(|child| child.matches_name(name));
