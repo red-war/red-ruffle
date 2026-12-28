@@ -310,8 +310,10 @@ impl<T: RenderTarget> Painter<T> {
     ) {
         let start = Instant::now();
         self.backend.submit_frame(clear, commands, cache_entries);
-        counts::add_waiting_time(self.backend.target().waiting_time());
         let is_counted = counts::are_wanted();
+        if is_counted {
+            counts::add_waiting_time(self.backend.target().waiting_time());
+        }
         if KNOWS_DRAWING_TIME || is_counted {
             let drawing_time = self.drawing_time.clone();
             let queue = &self.backend.descriptors().queue;
@@ -642,8 +644,7 @@ impl<T: RenderTarget> ThreadedRenderBackend<T> {
             painter.catch_up();
             let _ = answer.send(question(painter));
         });
-        received_answer
-            .recv()
+        counts::measure(counts::Step::Answer, || received_answer.recv())
             .expect("the drawing thread answers unless it has panicked")
     }
 
@@ -794,8 +795,7 @@ impl<T: RenderTarget> RenderBackend for ThreadedRenderBackend<T> {
                 .map(without_object)
                 .collect();
         }
-        self.waiting_frames
-            .send(())
+        counts::measure(counts::Step::Queue, || self.waiting_frames.send(()))
             .expect("the drawing thread doesn't end before this");
         self.frames += 1;
         let (frame, has_refresher, timing) = (self.frames, self.has_refresher, self.timing);

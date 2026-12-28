@@ -1,9 +1,8 @@
 //! Finds out what takes the time in a movie, for as long as someone wants to know.
 //!
-//! Another thread only adds up how much time passes. Whenever the movie calls a function or returns
-//! from one, that time belongs to the function that has run until then. The player also tells what else
-//! it does, with [`enter`]. As long as nobody wants to know, no time ever passes for this, and that's all
-//! that has to be looked at.
+//! A timer asks for a sample. At the next call or return, time since the last sample belongs to
+//! the function that has run until then. Section and span boundaries use the player's clock directly,
+//! so a delay in the timer never charges the next frame for the one before it.
 
 use crate::avm2::function::display_function;
 use crate::avm2::method::Method;
@@ -13,7 +12,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use web_time::Instant;
@@ -27,8 +26,8 @@ const MAX_LINES: usize = 90;
 /// Parts of the time that are smaller than this aren't worth a line.
 const MIN_PART: f64 = 0.01;
 
-/// The time that doesn't belong to anything yet, in microseconds.
-static PASSED: AtomicU32 = AtomicU32::new(0);
+/// The only check in the interpreter when profiling is off.
+static DUE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
@@ -37,6 +36,7 @@ thread_local! {
 /// A function that was called by its parent, or something that the player does.
 struct Call {
     function: usize,
+    parent: usize,
     children: Vec<usize>,
 
     /// How long it has run, without what it has called.
@@ -45,6 +45,12 @@ struct Call {
 
 struct Profile {
     is_running: Arc<AtomicBool>,
+    last: Instant,
+
+    /// Indices into the same call tree, not another walk of the stack for each sample.
+    in_span: bool,
+    samples: Vec<(usize, u64)>,
+    xml: XmlWork,
 
     /// What the player does, other than functions of the movie.
     section: &'static str,
@@ -56,11 +62,34 @@ struct Profile {
     calls: Vec<Call>,
 }
 
+/// Traversing a whole list in a loop condition can dwarf the cost of reading one child.
+#[derive(Default)]
+pub(super) struct XmlWork {
+    pub constructed: u64,
+    pub child: u64,
+    pub children: u64,
+    pub entries: u64,
+}
+
+pub(super) fn xml(count: impl FnOnce(&mut XmlWork)) {
+    PROFILE.with_borrow_mut(|profile| {
+        if let Some(profile) = profile
+            && profile.in_span
+        {
+            count(&mut profile.xml);
+        }
+    });
+}
+
 impl Profile {
     fn new(is_running: Arc<AtomicBool>) -> Self {
         Self {
             is_running,
-            section: "",
+            last: Instant::now(),
+            in_span: false,
+            samples: Vec::new(),
+            xml: XmlWork::default(),
+            section: "starting",
             names: FnvHashMap::default(),
             calls: vec![Call::new(0)],
         }
@@ -72,12 +101,21 @@ impl Profile {
             return known;
         }
         let new = self.calls.len();
-        self.calls.push(Call::new(function));
+        self.calls.push(Call {
+            parent,
+            ..Call::new(function)
+        });
         self.calls[parent].children.push(new);
         new
     }
 
-    fn add(&mut self, stack: &[Method<'_>], time: u64) {
+    fn note(&mut self, stack: &[Method<'_>]) {
+        let now = Instant::now();
+        let time = now.duration_since(self.last).as_micros() as u64;
+        if time == 0 {
+            return;
+        }
+        self.last = now;
         let section = self.section.as_ptr() as usize;
         self.names
             .entry(section)
@@ -91,10 +129,110 @@ impl Profile {
             call = self.child(call, function);
         }
         self.calls[call].time += time;
+        if self.in_span {
+            self.samples.push((call, time));
+        }
+    }
+
+    /// Only for a slow span. Keep the sections separate, even if the movie calls the same
+    /// function from a frame listener and again on receiving a message from the server.
+    fn slow_span(&self) -> String {
+        fn ranked(times: FnvHashMap<usize, u64>) -> Vec<(usize, u64)> {
+            let mut times: Vec<_> = times.into_iter().collect();
+            times.sort_unstable_by_key(|&(id, us)| (std::cmp::Reverse(us), id));
+            times
+        }
+        let mut own = FnvHashMap::default();
+        let mut paths = FnvHashMap::default();
+        let mut sections = FnvHashMap::default();
+        let mut totals = FnvHashMap::<usize, u64>::default();
+        for &(mut call, time) in &self.samples {
+            if self.calls[call].parent != 0 {
+                *own.entry(self.calls[call].function).or_default() += time;
+                *paths.entry(call).or_default() += time;
+            }
+            while self.calls[call].parent != 0 {
+                *totals.entry(call).or_default() += time;
+                call = self.calls[call].parent;
+            }
+            *sections.entry(self.calls[call].function).or_default() += time;
+        }
+
+        let mut text = String::new();
+        for (label, times, limit) in [("phases", sections, 12), ("sampled self", own, 6)] {
+            if times.is_empty() {
+                continue;
+            }
+            let _ = write!(text, "\n    {label} (ms):");
+            for (id, us) in ranked(times).into_iter().take(limit) {
+                if us < 50 {
+                    break;
+                }
+                let _ = write!(text, " {:.1} {:.96};", us as f64 / 1e3, self.names[&id]);
+            }
+        }
+        let XmlWork {
+            constructed,
+            child,
+            children,
+            entries,
+        } = self.xml;
+        if constructed + child + children > 0 {
+            let _ = write!(
+                text,
+                "\n    XML: {constructed} constructors, {child} child(), {children} children() over {entries} entries"
+            );
+        }
+        // Several leaves of a single event handler must not crowd out a second handler.
+        // Prefer one hot path per entry point, then fill any spare lines with other leaves.
+        let paths = ranked(paths);
+        let mut entries = FnvHashMap::default();
+        for &(leaf, _) in &paths {
+            let mut root = leaf;
+            while self.calls[self.calls[root].parent].parent != 0 {
+                root = self.calls[root].parent;
+            }
+            entries.entry(root).or_insert(leaf);
+        }
+        let mut first: Vec<_> = entries.into_iter().collect();
+        first.sort_unstable_by_key(|&(root, _)| (std::cmp::Reverse(totals[&root]), root));
+        let mut chosen: Vec<_> = first.iter().take(3).map(|&(_, leaf)| leaf).collect();
+        for (leaf, _) in paths {
+            if chosen.len() == 3 {
+                break;
+            }
+            if !chosen.contains(&leaf) {
+                chosen.push(leaf);
+            }
+        }
+        for mut call in chosen {
+            let mut path = Vec::new();
+            while self.calls[call].parent != 0 {
+                path.push(call);
+                call = self.calls[call].parent;
+            }
+            let _ = write!(
+                text,
+                "\n    sampled path (inclusive ms): {}",
+                self.names[&self.calls[call].function]
+            );
+            for (i, &node) in path.iter().enumerate().rev() {
+                if i >= 7 && i + 3 < path.len() {
+                    if i + 4 == path.len() {
+                        text += " > ...";
+                    }
+                    continue;
+                }
+                let name = &self.names[&self.calls[node].function];
+                let _ = write!(text, " > {name:.96} {:.1}", totals[&node] as f64 / 1e3);
+            }
+        }
+        text
     }
 
     /// Describes where the time went since the last time, in milliseconds.
     fn report(&mut self) -> String {
+        self.samples.clear();
         let calls = std::mem::replace(&mut self.calls, vec![Call::new(0)]);
         let mut totals: Vec<u64> = calls.iter().map(|call| call.time).collect();
         for (i, call) in calls.iter().enumerate().rev() {
@@ -124,7 +262,10 @@ impl Profile {
         report.list("functions with what they call", whole);
         report.text += "how they call each other:\n";
         report.tree(0, 0);
-        report.text
+        let text = report.text;
+        // A movie may have gone away and its addresses may be reused by another one.
+        self.names.clear();
+        text
     }
 }
 
@@ -132,6 +273,7 @@ impl Call {
     fn new(function: usize) -> Self {
         Self {
             function,
+            parent: 0,
             children: Vec::new(),
             time: 0,
         }
@@ -257,15 +399,11 @@ pub fn start() {
     let is_running = Arc::new(AtomicBool::new(true));
     let is_wanted = is_running.clone();
     let run = move || {
-        let mut last = Instant::now();
         while is_wanted.load(Ordering::Relaxed) {
             thread::sleep(INTERVAL);
-            let now = Instant::now();
-            let passed = now.duration_since(last).as_micros() as u32;
-            PASSED.fetch_add(passed, Ordering::Relaxed);
-            last = now;
+            DUE.store(true, Ordering::Relaxed);
         }
-        PASSED.store(0, Ordering::Relaxed);
+        DUE.store(false, Ordering::Relaxed);
     };
     if let Err(e) = thread::Builder::new().name("profile".into()).spawn(run) {
         return tracing::error!("Can't measure anything: {e}");
@@ -283,31 +421,61 @@ pub fn report() -> String {
     PROFILE.with_borrow_mut(|profile| profile.as_mut().map(Profile::report).unwrap_or_default())
 }
 
-/// Tells that the player does something else from now on, until the next time that this is called.
-pub fn enter(section: &'static str) {
-    if is_due() {
-        note(&[]);
-    }
+/// Begins a frame or a message. No previous work or idle time belongs to it.
+pub fn begin_span(section: &'static str) {
+    enter(section);
     PROFILE.with_borrow_mut(|profile| {
         if let Some(profile) = profile {
-            profile.section = section;
+            profile.samples.clear();
+            profile.xml = XmlWork::default();
+            profile.in_span = true;
         }
     });
 }
 
-/// Whether any time has passed that doesn't belong to anything yet.
+/// Ends the span without disturbing the longer running report. Ordinary frames don't need
+/// any sorting, symbol formatting or additional traversal of the call tree.
+pub fn end_span(describe: bool) -> String {
+    enter("between spans");
+    PROFILE.with_borrow_mut(|profile| {
+        let Some(profile) = profile else {
+            return String::new();
+        };
+        profile.in_span = false;
+        let text = if describe {
+            profile.slow_span()
+        } else {
+            String::new()
+        };
+        profile.samples.clear();
+        text
+    })
+}
+
+/// Tells that the player does something else from now on. Returns the previous section.
+pub fn enter(section: &'static str) -> &'static str {
+    PROFILE.with_borrow_mut(|profile| {
+        if let Some(profile) = profile {
+            profile.note(&[]);
+            std::mem::replace(&mut profile.section, section)
+        } else {
+            ""
+        }
+    })
+}
+
 #[inline(always)]
 pub(super) fn is_due() -> bool {
-    PASSED.load(Ordering::Relaxed) != 0
+    DUE.load(Ordering::Relaxed)
 }
 
 /// Notes that these functions have run until now, with the innermost one at the end.
 #[cold]
 pub(super) fn note(stack: &[Method<'_>]) {
-    let time = PASSED.swap(0, Ordering::Relaxed);
+    DUE.store(false, Ordering::Relaxed);
     PROFILE.with_borrow_mut(|profile| {
         if let Some(profile) = profile {
-            profile.add(stack, time.into());
+            profile.note(stack);
         }
     });
 }
@@ -329,6 +497,32 @@ mod tests {
             profile.calls[call].time += time;
         }
         profile
+    }
+
+    #[test]
+    fn slow_spans_keep_their_own_paths_and_leave_the_interval_intact() {
+        let mut profile = profile(&[
+            (&["waiting"], 1_000_000),
+            (&["enter frame", "Panel/update", "Text/find"], 73_000),
+            (&["sockets", "Reply", "Text/find"], 22_000),
+            (&["update GC"], 5_000),
+        ]);
+        profile
+            .samples
+            .extend([(4, 73_000), (7, 22_000), (8, 5_000)]);
+        let span = profile.slow_span();
+        assert!(!span.contains("waiting"));
+        assert!(span.contains("95.0 Text/find"));
+        assert!(span.contains("enter frame > Panel/update 73.0 > Text/find 73.0"));
+        assert!(span.contains("sockets > Reply 22.0 > Text/find 22.0"));
+        assert!(span.contains("5.0 update GC"));
+        profile.samples.clear();
+        profile.samples.push((7, 22_000));
+        assert!(!profile.slow_span().contains("Panel"));
+        let report = profile.report();
+        assert!(report.contains("1000.0 waiting"));
+        assert!(report.contains("95.0 Text/find"));
+        assert!(profile.slow_span().is_empty());
     }
 
     #[test]

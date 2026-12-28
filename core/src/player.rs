@@ -2725,13 +2725,15 @@ impl Player {
         });
 
         // Update mouse state (check for new hovered button, etc.)
+        let previous = profile::enter("mouse update");
         self.mutate_with_update_context(|context| {
             Self::update_drag(context);
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        // GC
+        profile::enter("update GC");
         self.gc_arena.borrow_mut().collect_debt();
+        profile::enter(previous);
 
         rval
     }

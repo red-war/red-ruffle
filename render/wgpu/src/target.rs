@@ -1,5 +1,6 @@
 use crate::Error;
 use crate::buffer_pool::PoolEntry;
+use crate::counts::{Step, measure};
 use crate::utils::{BufferDimensions, remove_srgb};
 use ruffle_render::bitmap::PixelRegion;
 use std::fmt::Debug;
@@ -141,7 +142,9 @@ impl SwapChainTarget {
         // A surface can get lost at any time. There are no textures then, but everything else still
         // works, so this drops the error rather than treating it as fatal.
         let _scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        self.window_surface.configure(device, &self.surface_config);
+        measure(Step::Configure, || {
+            self.window_surface.configure(device, &self.surface_config)
+        });
     }
 }
 
@@ -204,8 +207,8 @@ impl RenderTarget for SwapChainTarget {
         command_buffers: I,
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
-        let index = queue.submit(command_buffers);
-        queue.present(frame.texture);
+        let index = measure(Step::Submit, || queue.submit(command_buffers));
+        measure(Step::Present, || queue.present(frame.texture));
         index
     }
 }

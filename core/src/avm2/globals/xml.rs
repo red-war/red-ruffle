@@ -39,6 +39,7 @@ pub fn init<'gc>(
         }
     }
 
+    crate::avm2::profile::xml(|work| work.constructed += 1);
     let nodes = E4XNode::parse(
         value,
         activation,
@@ -684,6 +685,7 @@ pub fn child<'gc>(
     let xml = this.as_xml_object().unwrap();
     let multiname = name_to_multiname(activation, args.get_value(0), false)?;
 
+    crate::avm2::profile::xml(|work| work.child += 1);
     let list = xml.child(&multiname, activation);
     Ok(list.into())
 }
@@ -713,6 +715,10 @@ pub fn children<'gc>(
     let this = this.as_object().unwrap();
     let xml = this.as_xml_object().unwrap();
 
+    crate::avm2::profile::xml(|work| {
+        work.children += 1;
+        work.entries += xml.length().unwrap_or_default() as u64;
+    });
     // 1. Return the results of calling the [[Get]] method of x with argument "*"
     xml.get_property_local(&Multiname::any(), activation)
 }
