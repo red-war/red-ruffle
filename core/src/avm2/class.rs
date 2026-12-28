@@ -19,10 +19,10 @@ use crate::avm2::vtable::{VTable, VTableInitError};
 use crate::context::UpdateContext;
 use crate::string::{AvmString, WString};
 use bitflags::bitflags;
-use fnv::FnvHashMap;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::{OnceLock, RefLock};
 use gc_arena::{Collect, Finalization, Gc, Lock, Mutation};
+use smallvec::SmallVec;
 use swf::avm2::types::Trait as AbcTrait;
 
 use std::cell::{Cell, Ref};
@@ -181,22 +181,15 @@ pub struct ClassData<'gc> {
     #[collect(require_static)]
     builtin_type: Cell<Option<BuiltinType>>,
 
-    cell: RefLock<ClassDataMut<'gc>>,
-}
-
-#[derive(Collect)]
-#[collect(no_drop)]
-struct ClassDataMut<'gc> {
-    /// Maps a type parameter to the application of this class with that parameter.
-    ///
-    /// Only applicable if this class is generic.
-    applications: FnvHashMap<Option<Class<'gc>>, Class<'gc>>,
+    /// Vector is the only generic class. Keep Vector.<T> on T, not on the global Vector class,
+    /// which would keep T and its whole movie alive after it was unloaded.
+    vector: Lock<Option<Class<'gc>>>,
 
     /// The ClassObjects for this class.
     /// In almost all cases, this will either be empty or have a single object.
     /// However, a swf can run `newclass` multiple times on the same class
     /// to create multiple `ClassObjects`.
-    class_objects: Vec<ClassObject<'gc>>,
+    class_objects: RefLock<SmallVec<[ClassObject<'gc>; 1]>>,
 }
 
 impl PartialEq for Class<'_> {
@@ -239,10 +232,8 @@ impl<'gc> ClassData<'gc> {
             custom_constructor: None,
             linked_class: Lock::new(ClassLink::Unlinked),
             builtin_type: Cell::new(None),
-            cell: RefLock::new(ClassDataMut {
-                applications: FnvHashMap::default(),
-                class_objects: Vec::new(),
-            }),
+            vector: Lock::new(None),
+            class_objects: Default::default(),
         }
     }
 }
@@ -272,9 +263,8 @@ impl<'gc> Class<'gc> {
         Class(Gc::new(mc, class))
     }
 
-    pub fn add_application(self, mc: &Mutation<'gc>, param: Option<Class<'gc>>, cls: Class<'gc>) {
-        let write = unlock!(Gc::write(mc, self.0), ClassData, cell);
-        write.borrow_mut().applications.insert(param, cls);
+    pub fn set_vector(self, mc: &Mutation<'gc>, vector: Class<'gc>) {
+        unlock!(Gc::write(mc, self.0), ClassData, vector).set(Some(vector));
     }
 
     /// Apply type parameters to an existing class.
@@ -288,25 +278,18 @@ impl<'gc> Class<'gc> {
     ) -> Class<'gc> {
         let mc = context.gc();
 
-        let read = Gc::as_ref(this.0).cell.borrow();
-        if let Some(application) = read.applications.get(&param) {
-            return *application;
+        // The wildcard is a builtin and is not the same class as Vector.<Object>.
+        let object_vector_i_class = context.avm2.class_defs().object_vector;
+        let Some(param) = param else {
+            return object_vector_i_class;
+        };
+        if let Some(vector) = param.0.vector.get() {
+            return vector;
         }
-
-        // This can only happen for non-builtin Vector types,
-        // so let's create one here directly.
-
-        let object_vector_i_class = *read
-            .applications
-            .get(&None)
-            .expect("Vector.<*> not initialized?");
-        drop(read);
 
         let object_vector_c_class = object_vector_i_class
             .c_class()
             .expect("T$ cannot be generic");
-
-        let param = param.expect("Trying to create Vector<*>, which shouldn't happen here");
 
         // FIXME - we should store a `Multiname` instead of a `QName`, and use the
         // `params` field. For now, this is good enough to get tests passing
@@ -342,8 +325,7 @@ impl<'gc> Class<'gc> {
             .init_vtable_with_interfaces(context, Box::new([]))
             .expect("Specialized vector has no traits on itself");
 
-        let write = unlock!(Gc::write(mc, this.0), ClassData, cell);
-        write.borrow_mut().applications.insert(Some(param), i_class);
+        param.set_vector(mc, i_class);
         i_class
     }
 
@@ -353,12 +335,13 @@ impl<'gc> Class<'gc> {
     }
 
     pub fn add_class_object(self, mc: &Mutation<'gc>, class_object: ClassObject<'gc>) {
-        let write = unlock!(Gc::write(mc, self.0), ClassData, cell);
-        write.borrow_mut().class_objects.push(class_object);
+        unlock!(Gc::write(mc, self.0), ClassData, class_objects)
+            .borrow_mut()
+            .push(class_object);
     }
 
     pub fn class_objects(&self) -> Ref<'_, [ClassObject<'gc>]> {
-        Ref::map(self.0.cell.borrow(), |c| &*c.class_objects)
+        Ref::map(self.0.class_objects.borrow(), |objects| objects.as_slice())
     }
 
     pub fn class_object(self) -> Option<ClassObject<'gc>> {

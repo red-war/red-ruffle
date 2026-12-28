@@ -38,7 +38,7 @@ use crate::avm2::value::{Value, ValueKey};
 use fnv::{FnvHashMap, FnvHasher};
 use gc_arena::barrier::unlock;
 use gc_arena::lock::{Lock, RefLock};
-use gc_arena::{Collect, Gc, Mutation};
+use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use hashbrown::HashTable;
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -129,8 +129,8 @@ enum Reader<'gc> {
     /// What's known about an element of a list.
     Row(Gc<'gc, Row<'gc>>),
 
-    /// What small methods return for an object.
-    OwnResults(Gc<'gc, OwnResults<'gc>>),
+    /// Only the receiver owns these results. An object it read from can outlive the whole scene.
+    OwnResults(GcWeak<'gc, OwnResults<'gc>>),
 }
 
 impl Reader<'_> {
@@ -139,7 +139,7 @@ impl Reader<'_> {
         match self {
             Self::Results(results) => results.is_needed(),
             Self::Row(row) => row.is_needed(),
-            Self::OwnResults(_) => true,
+            Self::OwnResults(results) => !results.is_dropped(),
         }
     }
 }
@@ -208,8 +208,12 @@ impl<'gc> Readers<'gc> {
             Reader::Results(r) => entry.part == part && Gc::ptr_eq(r, results),
             _ => false,
         };
-        if !readers.list.borrow().iter().any(is_known) {
-            Self::add(readers, part, 0, Reader::Results(results), mc);
+        if !results.is_valid() || readers.list.borrow().iter().any(is_known) {
+            return;
+        }
+        if !Self::add(readers, part, 0, Reader::Results(results), mc) {
+            // Without this dependency neither a watched method nor a search index is safe to use.
+            Results::invalidate(results, mc);
         }
     }
 
@@ -231,7 +235,7 @@ impl<'gc> Readers<'gc> {
         which: Columns,
         mc: &Mutation<'gc>,
     ) -> bool {
-        Self::let_reader_know(parts, Reader::OwnResults(results), which, mc)
+        Self::let_reader_know(parts, Reader::OwnResults(Gc::downgrade(results)), which, mc)
     }
 
     fn let_reader_know(
@@ -240,23 +244,33 @@ impl<'gc> Readers<'gc> {
         columns: Columns,
         mc: &Mutation<'gc>,
     ) -> bool {
-        parts.iter().all(|(object, part)| {
-            let readers = Self::of(*object, mc);
+        let mut added = smallvec::SmallVec::<[_; 8]>::new();
+        for &(object, part) in parts {
+            let readers = Self::of(object, mc);
             let is_known = |entry: &Entry<'gc>| {
-                entry.part == *part
+                entry.part == part
                     && entry.columns & columns == columns
                     && match (entry.reader, reader) {
                         (Reader::Row(a), Reader::Row(b)) => Gc::ptr_eq(a, b),
-                        (Reader::OwnResults(a), Reader::OwnResults(b)) => Gc::ptr_eq(a, b),
+                        (Reader::OwnResults(a), Reader::OwnResults(b)) => GcWeak::ptr_eq(a, b),
                         _ => false,
                     }
             };
-            if readers.parts.get() & part.bit() == 0 || !readers.list.borrow().iter().any(is_known)
-            {
-                Self::add(readers, *part, columns, reader, mc);
+            if readers.parts.get() & part.bit() != 0 && readers.list.borrow().iter().any(is_known) {
+                continue;
             }
-            readers.list.borrow().len() <= MAX_READERS
-        })
+            if !Self::add(readers, part, columns, reader, mc) {
+                // A result is only kept if every dependency fits. Undo just the new entries.
+                for earlier in added.into_iter().rev() {
+                    unlock!(Gc::write(mc, earlier), Readers, list)
+                        .borrow_mut()
+                        .pop();
+                }
+                return false;
+            }
+            added.push(readers);
+        }
+        true
     }
 
     #[inline(always)]
@@ -291,10 +305,13 @@ impl<'gc> Readers<'gc> {
         columns: Columns,
         reader: Reader<'gc>,
         mc: &Mutation<'gc>,
-    ) {
+    ) -> bool {
         let mut list = unlock!(Gc::write(mc, this), Readers, list).borrow_mut();
-        if list.len() == list.capacity() {
+        if list.len() == list.capacity() || list.len() >= MAX_READERS {
             list.retain(|entry| entry.reader.is_needed());
+            if list.len() >= MAX_READERS {
+                return false;
+            }
         }
         list.push(Entry {
             part,
@@ -302,6 +319,7 @@ impl<'gc> Readers<'gc> {
             reader,
         });
         this.parts.set(this.parts.get() | part.bit());
+        true
     }
 
     /// Drops everything that relies on the given part of the object.
@@ -313,15 +331,18 @@ impl<'gc> Readers<'gc> {
     }
 
     fn note_probable_change(this: Gc<'gc, Self>, part: Part, mc: &Mutation<'gc>) {
-        let mut has_results = false;
+        let mut needs_cleanup = false;
         for entry in this.list.borrow().iter().filter(|e| e.part == part) {
             match entry.reader {
-                Reader::Results(_) => has_results = true,
+                Reader::Results(_) => needs_cleanup = true,
                 Reader::Row(row) => row.forget(entry.columns),
-                Reader::OwnResults(results) => results.forget(entry.columns),
+                Reader::OwnResults(results) => match results.upgrade(mc) {
+                    Some(results) => OwnResults::forget(results, entry.columns, mc),
+                    None => needs_cleanup = true,
+                },
             }
         }
-        if !has_results {
+        if !needs_cleanup {
             return;
         }
 
@@ -465,7 +486,7 @@ impl<'gc> Results<'gc> {
         }
 
         let write = Gc::write(mc, this);
-        unlock!(write, Results, list).borrow_mut().clear();
+        *unlock!(write, Results, list).borrow_mut() = HashTable::new();
         let users = std::mem::take(&mut *unlock!(write, Results, users).borrow_mut());
         for user in users {
             Self::invalidate(user, mc);
@@ -486,7 +507,7 @@ impl<'gc> Results<'gc> {
         if this.is_valid() {
             this.state.set(State::Dropped);
             let write = Gc::write(mc, this);
-            unlock!(write, Results, list).borrow_mut().clear();
+            *unlock!(write, Results, list).borrow_mut() = HashTable::new();
         }
     }
 }
@@ -911,4 +932,30 @@ fn hash_values<'gc>(values: impl Iterator<Item = Value<'gc>>) -> u64 {
         }
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_object_has_a_bounded_number_of_readers() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let shared = Gc::new(mc, Readers::new());
+            let add = |result| Readers::add(shared, Part::CONTENTS, 0, Reader::Results(result), mc);
+            let first = Results::for_index(mc);
+            assert!(add(first));
+            for _ in 1..MAX_READERS {
+                assert!(add(Results::for_index(mc)));
+            }
+            assert!(!add(Results::for_index(mc)));
+            assert_eq!(shared.list.borrow().len(), MAX_READERS);
+            Results::invalidate(first, mc);
+            let next = Results::for_index(mc);
+            assert!(add(next));
+            Readers::note_change(shared, Part::CONTENTS, mc);
+            assert!(!next.is_valid());
+            assert!(shared.list.borrow().is_empty());
+        });
+    }
 }

@@ -20,6 +20,8 @@ package {
 		private var table: Dictionary = new Dictionary();
 		private var fighters: Array;
 		private var headquarters: Headquarters = new Headquarters();
+		private var targets: Dictionary = new Dictionary(true);
+		private var lookout: Lookout = new Lookout(headquarters);
 		private var frames: int = 0;
 
 		public function Test() {
@@ -61,6 +63,16 @@ package {
 			fighters = [new Fighter("fighter", bell), new Fighter("other fighter", bell)];
 			fighters[1].partner = new Fighter("partner", bell);
 			fighters[0].partner = new Fighter("earlier partner", bell);
+			// A result can depend on a shared object which outlives both the receiver and the result.
+			for (var i: int = 0; i < 200; i++) lookout.choose();
+			targets[lookout.target] = -1;
+			lookout.target = null;
+			for (i = 0; i < 2304; i++) {
+				var temporary: Lookout = new Lookout(headquarters);
+				for (var j: int = 0; j < 12; j++) temporary.choose();
+				targets[temporary.target] = i;
+			}
+			temporary = null;
 			addEventListener(Event.ENTER_FRAME, fight);
 
 			addEventListener(Event.ENTER_FRAME, show);
@@ -113,6 +125,15 @@ package {
 			}
 			for each (var value: * in weakTable) {
 				ring.names.push("value: " + value);
+			}
+			if (frames >= 500) {
+				var left: int = 0;
+				var last: int = 0;
+				for each (var number: int in targets) {
+					left++;
+					last = number;
+				}
+				if (left) ring.names.push("retained targets: " + left + ", last: " + last);
 			}
 			alive.text = ring.names.join("; ");
 		}
@@ -176,7 +197,22 @@ class Fighter extends Waiting {
 	}
 }
 
+class Lookout {
+	public var base: Headquarters;
+	public var distance: int = 25;
+	public var target: Object = {};
+
+	public function Lookout(base: Headquarters) {
+		this.base = base;
+	}
+
+	public function choose(): Object {
+		return base.range + 2 * distance < 100 ? target : null;
+	}
+}
+
 class Headquarters {
+	public var range: int = 30;
 	private var bonuses: Array = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
 	public function strengthOf(fighter: Fighter): int {

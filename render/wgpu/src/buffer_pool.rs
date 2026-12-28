@@ -2,19 +2,49 @@ use crate::descriptors::Descriptors;
 use crate::globals::Globals;
 use crate::utils::create_texture;
 use fnv::FnvHashMap;
+use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, Weak};
 
-/// How many frames it takes at least until something that isn't used any more is let go.
+/// Check for resources that went unused for a full period of this many frames.
 const FRAMES_TO_KEEP: u32 = 120;
 
-struct PoolInner<T> {
-    /// The ones that were used last are at the end.
-    available: Vec<T>,
+/// Enough to reuse a 2048 by 2048 RGBA bitmap. Buffers in use don't count towards this.
+pub const MAX_IDLE_READBACK_BYTES: u64 = 16 << 20;
 
-    /// How many of the available ones weren't needed since `remove_unused` was last called.
+struct PoolInner<Type, Description> {
+    /// The ones that were used last are at the end.
+    available: VecDeque<(Type, Description)>,
+
+    /// How many at the front weren't needed since `remove_unused` was last called.
     unused: usize,
+    available_bytes: u64,
+    max_bytes: u64,
+}
+
+impl<Type, Description: BufferDescription> PoolInner<Type, Description> {
+    fn remove(&mut self, index: usize) -> (Type, Description) {
+        // Swapping with the last entry could move a recently used buffer into the unused prefix.
+        let entry = self.available.remove(index).expect("Buffer must exist");
+        if index < self.unused {
+            self.unused -= 1;
+        }
+        self.available_bytes -= entry.1.retained_bytes();
+        entry
+    }
+
+    fn put(&mut self, item: Type, description: Description) {
+        let bytes = description.retained_bytes();
+        if bytes > self.max_bytes {
+            return;
+        }
+        while self.available_bytes > self.max_bytes - bytes {
+            self.remove(0);
+        }
+        self.available_bytes += bytes;
+        self.available.push_back((item, description));
+    }
 }
 
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type + Send + Sync>;
@@ -37,15 +67,17 @@ impl TexturePool {
         Default::default()
     }
 
-    /// Has to be called after every frame. Lets go of what hasn't been needed for a while.
-    pub fn end_frame(&mut self) {
+    /// Has to be called after every frame. Returns whether it's time to collect unused resources.
+    pub fn end_frame(&mut self) -> bool {
         self.frames += 1;
-        if self.frames == FRAMES_TO_KEEP {
-            self.frames = 0;
-            self.pools.retain(|_, pool| pool.remove_unused());
-            self.globals_cache
-                .retain(|_, cached| std::mem::take(&mut cached.is_used));
+        if self.frames < FRAMES_TO_KEEP {
+            return false;
         }
+        self.frames = 0;
+        self.pools.retain(|_, pool| pool.remove_unused());
+        self.globals_cache
+            .retain(|_, cached| std::mem::take(&mut cached.is_used));
+        true
     }
 
     pub fn get_texture(
@@ -142,6 +174,11 @@ pub trait BufferDescription: Clone + Debug {
     /// Cost is an arbitrary unit, but lower is better.
     /// None means that the other buffer cannot be used in place of this one.
     fn cost_to_use(&self, other: &Self) -> Option<Self::Cost>;
+
+    /// Size of the allocation for pools with a byte limit. Texture pools don't count bytes.
+    fn retained_bytes(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +193,7 @@ impl BufferDescription for AlwaysCompatible {
 }
 
 pub struct BufferPool<Type, Description: BufferDescription> {
-    inner: Arc<Mutex<PoolInner<(Type, Description)>>>,
+    inner: Arc<Mutex<PoolInner<Type, Description>>>,
     constructor: Constructor<Type, Description>,
 }
 
@@ -168,13 +205,25 @@ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Descriptio
 
 impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
     pub fn new(constructor: Constructor<Type, Description>) -> Self {
+        Self::with_byte_limit(u64::MAX, constructor)
+    }
+
+    pub fn with_byte_limit(max_bytes: u64, constructor: Constructor<Type, Description>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
-                available: vec![],
+                available: VecDeque::new(),
                 unused: 0,
+                available_bytes: 0,
+                max_bytes,
             })),
             constructor,
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolInner<Type, Description>> {
+        self.inner
+            .lock()
+            .expect("Should not be able to lock recursively")
     }
 
     pub fn take(
@@ -182,10 +231,15 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         descriptors: &Descriptors,
         description: Description,
     ) -> PoolEntry<Type, Description> {
-        let mut guard = self
-            .inner
-            .lock()
-            .expect("Should not be able to lock recursively");
+        self.take_with(description, |d| (self.constructor)(descriptors, d))
+    }
+
+    fn take_with(
+        &self,
+        description: Description,
+        create: impl FnOnce(&Description) -> Type,
+    ) -> PoolEntry<Type, Description> {
+        let mut guard = self.lock();
         let mut best: Option<(Description::Cost, usize)> = None;
         for (i, (_, available)) in guard.available.iter().enumerate() {
             if let Some(cost) = description.cost_to_use(available) {
@@ -200,13 +254,11 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             }
         }
 
+        // On reuse the allocation can be larger than the request. Keep its original description.
         let (item, used_description) = if let Some((_, best)) = best {
-            let taken = guard.available.swap_remove(best);
-            guard.unused = guard.unused.min(guard.available.len());
-            taken
+            guard.remove(best)
         } else {
-            let item = (self.constructor)(descriptors, &description);
-            (item, description)
+            (create(&description), description)
         };
         PoolEntry {
             item: Some(item),
@@ -217,22 +269,30 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
 
     /// Lets go of what wasn't needed since the last time that this was called. Returns `false` if
     /// there's nothing left.
-    fn remove_unused(&self) -> bool {
-        let mut guard = self
-            .inner
-            .lock()
-            .expect("Should not be able to lock recursively");
-        let unused = guard.unused;
-        guard.available.drain(..unused);
+    pub fn remove_unused(&self) -> bool {
+        let mut guard = self.lock();
+        while guard.unused > 0 {
+            guard.remove(0);
+        }
         guard.unused = guard.available.len();
         !guard.available.is_empty() || Arc::weak_count(&self.inner) > 0
+    }
+
+    /// Keep the pool itself alive for outstanding entries and deferred copies.
+    pub fn clear(&self) {
+        let mut guard = self.lock();
+        guard.unused = 0;
+        guard.available_bytes = 0;
+        let available = std::mem::take(&mut guard.available);
+        drop(guard);
+        drop(available);
     }
 }
 
 pub struct PoolEntry<Type, Description: BufferDescription> {
     item: Option<Type>,
     description: Description,
-    pool: Weak<Mutex<PoolInner<(Type, Description)>>>,
+    pool: Weak<Mutex<PoolInner<Type, Description>>>,
 }
 
 impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
@@ -257,8 +317,7 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
         {
             pool.lock()
                 .expect("Should not be able to lock recursively")
-                .available
-                .push((item, self.description.clone()))
+                .put(item, self.description.clone());
         }
     }
 }
@@ -268,5 +327,116 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 
     fn deref(&self) -> &Self::Target {
         self.item.as_ref().expect("Item should exist until dropped")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::BufferDimensions;
+
+    // Use the allocation size in place of a GPU buffer, but take and return real pool entries.
+    type ReadbackPool = BufferPool<u64, BufferDimensions>;
+    const ROW: u64 = 1024 * 4;
+
+    fn pool(max_bytes: u64) -> ReadbackPool {
+        BufferPool::with_byte_limit(max_bytes, Box::new(|_, _| unreachable!()))
+    }
+
+    fn readback(pool: &ReadbackPool, height: usize) -> PoolEntry<u64, BufferDimensions> {
+        let dimensions = BufferDimensions::new(1024, height, wgpu::TextureFormat::Rgba8Unorm);
+        pool.take_with(dimensions, BufferDimensions::size)
+    }
+
+    fn idle_bytes(pool: &ReadbackPool) -> u64 {
+        let inner = pool.lock();
+        let bytes = inner.available.iter().map(|(size, _)| *size).sum::<u64>();
+        assert_eq!(inner.available_bytes, bytes);
+        bytes
+    }
+
+    #[test]
+    fn growing_readbacks_keep_only_the_newest_that_fit() {
+        let unlimited = pool(u64::MAX);
+        let limited = pool(MAX_IDLE_READBACK_BYTES);
+        for height in 1024..=1055 {
+            drop(readback(&unlimited, height));
+            drop(readback(&limited, height));
+            assert!(idle_bytes(&limited) <= MAX_IDLE_READBACK_BYTES);
+        }
+        assert_eq!(idle_bytes(&unlimited), ROW * (1024..=1055).sum::<u64>());
+        assert_eq!(idle_bytes(&limited), ROW * (1053 + 1054 + 1055));
+    }
+
+    #[test]
+    fn row_padding_counts_towards_the_limit() {
+        let pool = pool(1024);
+        // 780 bytes of pixels, but three 512-byte rows in the readback buffer.
+        let dimensions = BufferDimensions::new(65, 3, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(dimensions.size(), 3 * 512);
+        drop(pool.take_with(dimensions, BufferDimensions::size));
+        assert_eq!(idle_bytes(&pool), 0);
+    }
+
+    #[test]
+    fn oversized_readbacks_dont_displace_smaller_buffers() {
+        let pool = pool(MAX_IDLE_READBACK_BYTES);
+        drop(readback(&pool, 1));
+        let oversized = readback(&pool, 4097);
+        assert!(*oversized > MAX_IDLE_READBACK_BYTES);
+        drop(oversized);
+        assert_eq!(idle_bytes(&pool), ROW);
+        drop(readback(&pool, 4096));
+        assert_eq!(idle_bytes(&pool), MAX_IDLE_READBACK_BYTES);
+    }
+
+    #[test]
+    fn clearing_keeps_outstanding_buffers_and_their_allocation_sizes() {
+        let pool = Arc::new(pool(MAX_IDLE_READBACK_BYTES));
+        let deferred = pool.clone();
+        drop(readback(&pool, 4));
+        drop(readback(&pool, 8));
+        assert!(pool.remove_unused());
+        let in_use = readback(&pool, 2);
+        assert_eq!(idle_bytes(&pool), 8 * ROW);
+        pool.clear();
+        assert_eq!(idle_bytes(&deferred), 0);
+        assert!(pool.remove_unused());
+        assert_eq!(*in_use, 4 * ROW);
+        drop(in_use);
+        assert_eq!(idle_bytes(&pool), 4 * ROW);
+        assert_eq!(*readback(&deferred, 3), 4 * ROW);
+    }
+
+    #[test]
+    fn readbacks_expire_after_a_full_unused_period() {
+        let mut textures = TexturePool::new();
+        let pool = pool(ROW);
+        drop(readback(&pool, 1));
+        for _ in 0..2 * FRAMES_TO_KEEP {
+            assert_eq!(idle_bytes(&pool), ROW);
+            if textures.end_frame() {
+                pool.remove_unused();
+            }
+        }
+        assert_eq!(idle_bytes(&pool), 0);
+    }
+
+    #[test]
+    fn eviction_and_best_fit_preserve_recently_used_buffers() {
+        let pool = pool(14 * ROW);
+        for height in [1, 2, 4] {
+            drop(readback(&pool, height));
+        }
+        assert!(pool.remove_unused());
+        // The budget evicts the first entry. Taking the best fit out of the remaining old
+        // entries must not move the newest one (8 rows) into the unused prefix.
+        drop(readback(&pool, 8));
+        assert_eq!(*readback(&pool, 1), 2 * ROW);
+        assert_eq!(idle_bytes(&pool), 14 * ROW);
+        assert!(pool.remove_unused());
+        assert_eq!(idle_bytes(&pool), 10 * ROW);
+        assert!(!pool.remove_unused());
+        assert_eq!(idle_bytes(&pool), 0);
     }
 }

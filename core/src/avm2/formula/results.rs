@@ -126,7 +126,6 @@ impl<'gc> OwnResults<'gc> {
             return;
         };
 
-        result.value = value;
         result.fills.set(result.fills.get() + 1);
         if result.fills.get() >= FILLS_PER_REVIEW {
             let uses = result.uses.replace(0);
@@ -135,12 +134,22 @@ impl<'gc> OwnResults<'gc> {
                 return;
             }
         }
+        result.value = value;
         results.known.set(results.known.get() | 1 << index);
     }
 
-    /// Something has changed that these results rely on.
-    pub fn forget(&self, results: Columns) {
-        self.known.set(self.known.get() & !results);
+    /// The method might never be called again. Don't keep its old return value alive until then.
+    pub fn forget(this: Gc<'gc, Self>, results: Columns, mc: &Mutation<'gc>) {
+        let mut forgotten = this.known.get() & results;
+        if forgotten == 0 {
+            return;
+        }
+        this.known.set(this.known.get() & !forgotten);
+        let mut list = unlock!(Gc::write(mc, this), OwnResults, list).borrow_mut();
+        while forgotten != 0 {
+            list[forgotten.trailing_zeros() as usize].value = Value::Undefined;
+            forgotten &= forgotten - 1;
+        }
     }
 }
 

@@ -126,6 +126,10 @@ impl BufferDescription for BufferDimensions {
             None
         }
     }
+
+    fn retained_bytes(&self) -> u64 {
+        self.size()
+    }
 }
 
 /// Browsers don't tell right away if there isn't enough memory.
@@ -178,8 +182,14 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     index: Option<wgpu::SubmissionIndex>,
     with_rgba: F,
 ) -> R {
+    // Map only the rows of this copy, so threaded readback doesn't copy the unused tail of a
+    // larger pooled buffer. Keeping row padding preserves both map alignment and the stride.
+    let size = dimensions.size();
+    if size == 0 {
+        return with_rgba(&[], dimensions.padded_bytes_per_row);
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
-    let buffer_slice = buffer.slice(..);
+    let buffer_slice = buffer.slice(..size);
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
         sender.send(result).unwrap();
     });

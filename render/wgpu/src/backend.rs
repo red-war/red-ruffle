@@ -1,5 +1,5 @@
 use crate::buffer_builder::BufferBuilder;
-use crate::buffer_pool::{BufferPool, TexturePool};
+use crate::buffer_pool::{BufferPool, MAX_IDLE_READBACK_BYTES, TexturePool};
 use crate::context3d::WgpuContext3D;
 use crate::counts;
 use crate::filters::FilterSource;
@@ -241,16 +241,17 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             target.format(),
         );
 
-        let offscreen_buffer_pool = BufferPool::new(Box::new(
-            |descriptors: &Descriptors, dimensions: &BufferDimensions| {
+        let offscreen_buffer_pool = BufferPool::with_byte_limit(
+            MAX_IDLE_READBACK_BYTES,
+            Box::new(|descriptors: &Descriptors, dimensions: &BufferDimensions| {
                 descriptors.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: dimensions.size(),
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 })
-            },
-        ));
+            }),
+        );
 
         let chunk_buffers = ChunkBuffers::new(&descriptors);
         let active_frame = ActiveFrame::new(&descriptors);
@@ -678,6 +679,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
     pub fn release_unused_memory(&mut self) {
         self.texture_pool = TexturePool::new();
         self.offscreen_texture_pool = TexturePool::new();
+        self.offscreen_buffer_pool.clear();
         self.descriptors.texture_recycler.clear();
         // Nothing is freed as long as the graphics card could still be using it
         let poll_type = wgpu::PollType::wait_indefinitely();
@@ -894,7 +896,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         self.descriptors.texture_recycler.end_frame();
         self.texture_pool.end_frame();
-        self.offscreen_texture_pool.end_frame();
+        if self.offscreen_texture_pool.end_frame() {
+            self.offscreen_buffer_pool.remove_unused();
+        }
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");

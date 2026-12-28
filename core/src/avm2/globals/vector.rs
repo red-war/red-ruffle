@@ -714,8 +714,6 @@ fn setup_vector_class<'gc>(
     new_name: &'static str,
     param_class: Option<Class<'gc>>,
 ) -> Class<'gc> {
-    let generic_vector_cls = activation.avm2().class_defs().generic_vector;
-
     let vector_ns = activation.avm2().namespaces.vector_internal;
 
     // First, lookup the class
@@ -733,10 +731,10 @@ fn setup_vector_class<'gc>(
 
     vector_cls.set_name(activation.gc(), QName::new(vector_ns, new_name));
 
-    // Set its parameter to the given parameter and add it to the map of
-    // applications on the generic vector Class
     vector_cls.set_param(activation.gc(), Some(param_class));
-    generic_vector_cls.add_application(activation.gc(), param_class, vector_cls);
+    if let Some(param) = param_class {
+        param.set_vector(activation.gc(), vector_cls);
+    }
 
     vector_cls
 }
@@ -780,10 +778,7 @@ pub fn init_vector_class_defs(activation: &mut Activation<'_, '_>) {
 fn setup_vector_class_object<'gc>(
     activation: &mut Activation<'_, 'gc>,
     vector_name: &'static str,
-    param_class: Option<Class<'gc>>,
 ) -> ClassObject<'gc> {
-    let generic_vector_cls = activation.avm2().classes().generic_vector;
-
     let vector_ns = activation.avm2().namespaces.vector_internal;
 
     // `vector_name` should be ASCII
@@ -796,25 +791,14 @@ fn setup_vector_class_object<'gc>(
         .get_defined_value(activation, QName::new(vector_ns, class_name))
         .expect("Vector class should be defined");
 
-    let vector_cls = value.as_object().unwrap().as_class_object().unwrap();
-
-    generic_vector_cls.add_application(activation.gc(), param_class, vector_cls);
-
-    vector_cls
+    value.as_object().unwrap().as_class_object().unwrap()
 }
 
 pub fn init_vector_class_objects(activation: &mut Activation<'_, '_>) {
-    // Register Vector$int/uint/Number/Object as being applications of the Vector ClassObject
-    let number_cls = activation.avm2().class_defs().number;
-    setup_vector_class_object(activation, "Vector$double", Some(number_cls));
-
-    let int_cls = activation.avm2().class_defs().int;
-    setup_vector_class_object(activation, "Vector$int", Some(int_cls));
-
-    let uint_cls = activation.avm2().class_defs().uint;
-    setup_vector_class_object(activation, "Vector$uint", Some(uint_cls));
-
-    let object_vector = setup_vector_class_object(activation, "Vector$object", None);
+    setup_vector_class_object(activation, "Vector$double");
+    setup_vector_class_object(activation, "Vector$int");
+    setup_vector_class_object(activation, "Vector$uint");
+    let object_vector = setup_vector_class_object(activation, "Vector$object");
 
     // Manually set the object vector class since it's in an internal namespace
     // (`avm2_system_classes_playerglobal` only works for classes in public namespaces)

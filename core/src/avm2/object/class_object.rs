@@ -20,12 +20,8 @@ use crate::avm2::value::Value;
 use crate::avm2::vtable::VTable;
 use crate::context::UpdateContext;
 use crate::string::AvmString;
-use fnv::FnvHashMap;
 use gc_arena::barrier::unlock;
-use gc_arena::{
-    Collect, Gc, GcWeak, Mutation,
-    lock::{Lock, RefLock},
-};
+use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use std::fmt::Debug;
@@ -65,16 +61,6 @@ pub struct ClassObjectData<'gc> {
     /// If `None`, this class has no parent. In practice, this is only used for
     /// interfaces (at least by the AS3 compiler in Animate CC 2020.)
     superclass_object: Option<ClassObject<'gc>>,
-
-    /// List of all applications of this class.
-    ///
-    /// Only applicable if this class is generic.
-    ///
-    /// It is legal to apply a type with the value `null`, which is represented
-    /// as `None` here. AVM2 considers both applications to be separate
-    /// classes, though we consider the parameter to be the class `Object` when
-    /// we get a param of `null`.
-    applications: RefLock<FnvHashMap<Option<Class<'gc>>, ClassObject<'gc>>>,
 
     /// VTable used for instances of this class.
     ///
@@ -191,7 +177,6 @@ impl<'gc> ClassObject<'gc> {
                 class_scope: scope,
                 instance_scope: Lock::new(scope),
                 superclass_object,
-                applications: RefLock::new(Default::default()),
                 instance_vtable: Lock::new(c_class.vtable(activation.context)),
             },
         ));
@@ -628,17 +613,6 @@ impl<'gc> ClassObject<'gc> {
         )
     }
 
-    pub fn add_application(
-        &self,
-        mc: &Mutation<'gc>,
-        param: Option<Class<'gc>>,
-        cls: ClassObject<'gc>,
-    ) {
-        unlock!(Gc::write(mc, self.0), ClassObjectData, applications)
-            .borrow_mut()
-            .insert(param, cls);
-    }
-
     /// Parametrize this class. This does not check to ensure that this class is generic.
     pub fn parametrize(
         &self,
@@ -647,33 +621,20 @@ impl<'gc> ClassObject<'gc> {
     ) -> ClassObject<'gc> {
         let self_class = self.inner_class_definition();
 
-        if let Some(application) = self.0.applications.borrow().get(&class_param) {
-            return *application;
-        }
-
-        // if it's not a known application, then it's not int/uint/Number/*,
-        // so it must be a simple Vector.<*>-derived class.
-
         let parameterized_class =
             Class::with_type_param(activation.context, self_class, class_param);
+        // Vector specializations are created here or during builtin initialization. Either way
+        // from_class_minimal already records the unique class object on the specialization.
+        if let Some(application) = parameterized_class.class_object() {
+            return application;
+        }
 
         // NOTE: this isn't fully accurate, but much simpler.
         // FP's Vector is more of special case that literally copies some parent class's properties
         // main example: Vector.<Object>.prototype === Vector.<*>.prototype
 
         let vector_star_cls = activation.avm2().classes().object_vector;
-        let class_object =
-            Self::from_class_partial(activation, parameterized_class, Some(vector_star_cls));
-
-        unlock!(
-            Gc::write(activation.gc(), self.0),
-            ClassObjectData,
-            applications
-        )
-        .borrow_mut()
-        .insert(class_param, class_object);
-
-        class_object
+        Self::from_class_partial(activation, parameterized_class, Some(vector_star_cls))
     }
 
     pub fn call(
