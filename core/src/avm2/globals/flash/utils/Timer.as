@@ -4,7 +4,9 @@ package flash.utils {
 
     [Ruffle(InstanceAllocator)]
     public class Timer extends EventDispatcher {
+        [Ruffle(NativeAccessible)]
         private var _currentCount:int;
+
         private var _repeatCount:int;
 
         [Ruffle(NativeAccessible)]

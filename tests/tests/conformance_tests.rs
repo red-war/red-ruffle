@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::sleep;
 
+mod countdowns;
 mod environment;
 mod external_interface;
 mod fit_windows;
@@ -89,6 +90,11 @@ fn main() {
         .sorted_by_name();
 
     // Manual tests here, since #[test] doesn't work once we use our own test harness
+    let env_clone = env.clone();
+    runner.with_additional_test(Trial::test("countdowns", move || {
+        countdowns::countdowns(&*env_clone)
+    }));
+
     let env_clone = env.clone();
     runner.with_additional_test(Trial::test("external_interface_avm1", move || {
         external_interface_avm1(&*env_clone)

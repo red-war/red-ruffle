@@ -5,11 +5,13 @@
 //! readable names, texts, the addresses of pictures, and the movie's own data about something.
 //!
 //! Almost all of this only reads. But numbers that the movie keeps in objects of their own are asked for their
-//! value, and there's a way to fill in text fields.
+//! value, and there are ways to fill in text fields and to have countdowns be over sooner.
 
+mod countdown;
 mod record;
 mod selector;
 
+pub use countdown::Countdowns;
 pub use selector::{Selector, SelectorError};
 
 use crate::avm2::globals::slots::flash_events_event_dispatcher as dispatcher_slots;
@@ -648,10 +650,14 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
 
     /// The events that something waits for, along with the object that the function belongs to.
     fn handlers(&mut self, object: DisplayObject<'gc>) -> Vec<(String, Option<Value<'gc>>)> {
-        let Some(object) = object.object2() else {
-            return Vec::new();
-        };
-        let list = object.get_slot(dispatcher_slots::DISPATCH_LIST).as_object();
+        let object = object.object2().map(Object::from);
+        object.map_or_else(Vec::new, |object| self.listeners(object))
+    }
+
+    /// The same for anything that has events, which doesn't have to be on the stage.
+    fn listeners(&mut self, dispatcher: Object<'gc>) -> Vec<(String, Option<Value<'gc>>)> {
+        let list = dispatcher.get_slot(dispatcher_slots::DISPATCH_LIST);
+        let list = list.as_object();
         let Some(list) = list.and_then(|list| list.as_dispatch_object()) else {
             return Vec::new();
         };
