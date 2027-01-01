@@ -152,8 +152,6 @@ impl<'gc> AvmStringInterner<'gc> {
         start_index: usize,
         end_index: usize,
     ) -> AvmString<'gc> {
-        // TODO: return original string if full range
-
         // It's assumed that start<=end. This is tested later via a range check.
         if start_index == end_index {
             self.common.str_.into() // this is the empty string
@@ -162,6 +160,9 @@ impl<'gc> AvmStringInterner<'gc> {
             && let Some(s) = self.common.ascii_chars.get(c as usize)
         {
             (*s).into()
+        } else if start_index == 0 && end_index == s.len() {
+            // Also the result of splitting a string when there was no delimiter.
+            s
         } else {
             AvmString::substring(mc, s, start_index, end_index)
         }
@@ -349,6 +350,29 @@ mod tests {
     fn is_shared<'gc>(a: AvmString<'gc>, b: AvmString<'gc>) -> bool {
         assert_eq!(a, b);
         AvmString::ptr_eq(&a, &b)
+    }
+
+    #[test]
+    fn full_ranges_reuse_their_source() {
+        gc_arena::arena::rootless_mutate(|mc| {
+            let interner = Box::leak(Box::new(AvmStringInterner::new(mc)));
+            let context = StringContext::from_parts(mc, interner);
+            for text in ["no delimiter here", "完整的中文字符串也不用再分配"] {
+                let s = AvmString::new_utf8(mc, text);
+                let part = context.substring(s, 1..s.len());
+                assert!(part.is_dependent());
+                for source in [s, part] {
+                    assert!(is_shared(
+                        source,
+                        context.substring(source, 0..source.len())
+                    ));
+                    let mut pieces = source.split_dependent(&context, b',');
+                    assert!(is_shared(source, pieces.next().unwrap()));
+                    assert!(pieces.next().is_none());
+                }
+                assert!(is_shared(context.empty(), context.substring(s, 1..1)));
+            }
+        });
     }
 
     #[test]
