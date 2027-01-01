@@ -60,6 +60,13 @@ pub fn inspect(environment: &impl Environment) -> Result<(), libtest_mimic::Fail
         assert_eq!(reachable.len(), 1);
         assert_eq!(reachable[0]["rect"], serde_json::json!([165, 45, 10, 10]));
         assert_eq!(reachable[0]["point"], serde_json::json!([170.0, 50.0]));
+        for query in [icons, "[picture=CloseIcon]:clickable", "[_type=2]", "#windows:direct"] {
+            let mut expected = find(inspector, query, &["level"]);
+            for item in &mut expected {
+                item.as_object_mut().unwrap().remove("point");
+            }
+            assert_eq!(find(inspector, query, &["!point", "level"]), expected);
+        }
         assert_eq!(count(inspector, "[picture=CloseIcon]:unique"), 0);
         assert_eq!(count(inspector, "[picture=CloseIcon]:clickable:unique"), 1);
         assert_eq!(count(inspector, "#missing:unique"), 0);

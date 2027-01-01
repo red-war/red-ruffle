@@ -238,12 +238,17 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
     }
 
     /// Describes everything that fits the selector and isn't hidden. The keys are for values to add, like those
-    /// in a selector. With `*`, all of the movie's data is added.
+    /// in a selector. With `*`, all of the movie's data is added. A leading `!point` skips finding a click
+    /// point for each result, without changing which objects match `:clickable` or `:direct`.
     pub fn find(&mut self, selector: &Selector, keys: &[&str]) -> Json {
         let found = self.find_all(selector);
+        let (points, keys) = match keys {
+            ["!point", rest @ ..] => (false, rest),
+            _ => (true, keys),
+        };
         found
             .into_iter()
-            .map(|object| self.describe_found(object, keys))
+            .map(|object| self.describe_found(object, keys, points))
             .collect()
     }
 
@@ -737,12 +742,12 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
         path.into()
     }
 
-    fn describe_found(&mut self, object: DisplayObject<'gc>, keys: &[&str]) -> Json {
+    fn describe_found(&mut self, object: DisplayObject<'gc>, keys: &[&str], points: bool) -> Json {
         self.parts = 0;
         let mut result = self.describe(object, keys.contains(&"*"));
         result["rect"] = json!(self.rectangle(object));
         result["label"] = self.whole_text(object).into();
-        if let Some(point) = self.click_point(object, false) {
+        if points && let Some(point) = self.click_point(object, false) {
             result["point"] = json!(point);
         }
         let keys = keys.iter().filter(|key| **key != "*");
