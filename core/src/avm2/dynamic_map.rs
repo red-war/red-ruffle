@@ -75,7 +75,20 @@ pub struct Place(Cell<u32>);
 /// allocates the table once there are some.
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
-pub struct DynamicMap<K, V>(Option<Box<Table<K, V>>>);
+pub struct DynamicMap<K, V>(Option<Box<Storage<K, V>>>);
+
+/// Single-property objects are common, for example records in an array. Keep the entry in
+/// the space that would otherwise hold the hash table, until a second key is added.
+#[derive(Debug, Clone, Collect)]
+#[collect(no_drop)]
+enum Storage<K, V> {
+    One {
+        pair: (K, DynamicProperty<V>),
+        #[collect(require_static)]
+        enumerating: Cell<bool>,
+    },
+    Many(Table<K, V>),
+}
 
 /// Uses `HashTable` directly to expose stable bucket indices, which are
 /// needed for correct iteration when entries are added or removed mid-iteration.
@@ -107,32 +120,59 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     fn table_mut(&mut self) -> &mut HashTable<(K, DynamicProperty<V>)> {
-        let table = self.0.get_or_insert_with(|| {
-            Box::new(Table {
+        let empty = || {
+            Storage::Many(Table {
                 table: HashTable::new(),
                 public_index: Cell::new(0),
                 real_index: Cell::new(0),
             })
-        });
+        };
+        let storage = self.0.get_or_insert_with(|| Box::new(empty()));
+        let old = matches!(**storage, Storage::One { .. })
+            .then(|| std::mem::replace(&mut **storage, empty()));
+        let Storage::Many(table) = &mut **storage else {
+            unreachable!()
+        };
+        if let Some(Storage::One { pair, enumerating }) = old {
+            let hash = hash_key(&pair.0);
+            table.table.insert_unique(hash, pair, |(k, _)| hash_key(k));
+            // If a loop is in progress, keep its cursor on the original key, even when a new
+            // property will occupy an earlier bucket.
+            if enumerating.get() {
+                table.public_index.set(1);
+                table
+                    .real_index
+                    .set(table.table.find_bucket_index(hash, |_| true).unwrap());
+            }
+        }
         &mut table.table
     }
 
-    /// Makes sure that the given number of properties can be added without another allocation.
+    /// Makes sure that the given number of properties can be added without another table allocation.
     pub fn reserve(&mut self, additional: usize) {
-        self.table_mut().reserve(additional, |(k, _)| hash_key(k));
+        if additional > 1 || (additional == 1 && !self.is_empty()) {
+            self.table_mut().reserve(additional, |(k, _)| hash_key(k));
+        }
     }
 
     pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
-        let table = &self.0.as_ref()?.table;
-
-        table.find(hash_key(key), |(k, _)| k == key).map(|(_, v)| v)
+        match self.0.as_deref()? {
+            Storage::One { pair: (k, v), .. } => (k == key).then_some(v),
+            Storage::Many(table) => table
+                .table
+                .find(hash_key(key), |(k, _)| k == key)
+                .map(|(_, v)| v),
+        }
     }
 
     /// Like `get`, but first looks where another map had this key. Those that have been filled in the
     /// same way have it at the same place, so there's often no need to search for it.
     #[inline]
     pub fn get_from(&self, place: &Place, key: &K) -> Option<&DynamicProperty<V>> {
-        let table = &self.0.as_ref()?.table;
+        let table = match self.0.as_deref()? {
+            Storage::One { pair: (k, v), .. } => return (k == key).then_some(v),
+            Storage::Many(table) => &table.table,
+        };
         if let Some((k, v)) = table.get_bucket(place.0.get() as usize)
             && k == key
         {
@@ -149,8 +189,14 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
-        let table = self.0.iter().flat_map(|table| &table.table);
-        table.map(|(k, v)| (k, v))
+        let (one, many) = match self.0.as_deref() {
+            None => (None, None),
+            Some(Storage::One { pair, .. }) => (Some(pair), None),
+            Some(Storage::Many(table)) => (None, Some(&table.table)),
+        };
+        one.into_iter()
+            .chain(many.into_iter().flatten())
+            .map(|(k, v)| (k, v))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
@@ -158,7 +204,11 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     pub fn len(&self) -> usize {
-        self.0.as_ref().map_or(0, |table| table.table.len())
+        match self.0.as_deref() {
+            None => 0,
+            Some(Storage::One { .. }) => 1,
+            Some(Storage::Many(table)) => table.table.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,6 +216,26 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     pub fn insert(&mut self, key: K, new_value: V) {
+        match self.0.as_deref_mut() {
+            None => {
+                self.0 = Some(Box::new(Storage::One {
+                    pair: (
+                        key,
+                        DynamicProperty {
+                            value: new_value,
+                            enumerable: true,
+                        },
+                    ),
+                    enumerating: Cell::new(false),
+                }));
+                return;
+            }
+            Some(Storage::One { pair: (k, v), .. }) if *k == key => {
+                v.value = new_value;
+                return;
+            }
+            _ => {}
+        }
         let hash = hash_key(&key);
 
         match self
@@ -190,7 +260,18 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
-        let table = &mut self.0.as_mut()?.table;
+        if let Storage::One { pair, enumerating } = self.0.as_deref()? {
+            if &pair.0 != key {
+                return None;
+            }
+            if !enumerating.get() {
+                let Storage::One { pair, .. } = *self.0.take().unwrap() else {
+                    unreachable!()
+                };
+                return Some(pair.1);
+            }
+        }
+        let table = self.table_mut();
 
         match table.find_entry(hash_key(key), |(k, _)| k == key) {
             Ok(occupied) => Some(occupied.remove().0.1),
@@ -200,17 +281,41 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
 
     /// Removes all properties whose keys aren't accepted.
     pub fn retain_keys(&mut self, mut is_kept: impl FnMut(&K) -> bool) {
-        if let Some(table) = &mut self.0 {
-            table.table.retain(|(k, _)| is_kept(k));
+        match self.0.as_deref_mut() {
+            Some(Storage::One { pair, enumerating }) => {
+                if is_kept(&pair.0) {
+                    return;
+                }
+                if enumerating.get() {
+                    self.table_mut().clear();
+                } else {
+                    self.0 = None;
+                }
+            }
+            Some(Storage::Many(table)) => table.table.retain(|(k, _)| is_kept(k)),
+            None => {}
         }
     }
 
     pub fn next(&self, index: usize) -> Option<usize> {
-        self.0.as_ref()?.next(index)
+        match self.0.as_deref()? {
+            Storage::One { pair, enumerating } => {
+                if index != 1 || !enumerating.get() {
+                    enumerating.set(index <= 1 && pair.1.enumerable);
+                }
+                (index == 0 && enumerating.get()).then_some(1)
+            }
+            Storage::Many(table) => table.next(index),
+        }
     }
 
     pub fn pair_at(&self, index: usize) -> Option<&(K, DynamicProperty<V>)> {
-        self.0.as_ref()?.pair_at(index)
+        match self.0.as_deref()? {
+            Storage::One { pair, enumerating } => ((index <= 1 && pair.1.enumerable)
+                || (index == 1 && enumerating.get()))
+            .then_some(pair),
+            Storage::Many(table) => table.pair_at(index),
+        }
     }
 
     pub fn key_at(&self, index: usize) -> Option<&K> {
@@ -222,9 +327,12 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     }
 
     pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
-        if let Some(table) = &mut self.0
-            && let Some((_, prop)) = table.table.find_mut(hash_key(key), |(k, _)| k == key)
-        {
+        let pair = match self.0.as_deref_mut() {
+            Some(Storage::One { pair, .. }) => (&pair.0 == key).then_some(pair),
+            Some(Storage::Many(table)) => table.table.find_mut(hash_key(key), |(k, _)| k == key),
+            None => None,
+        };
+        if let Some((_, prop)) = pair {
             prop.enumerable = enumerable;
         }
     }
@@ -321,7 +429,63 @@ impl<K, V> Table<K, V> {
 #[cfg(test)]
 mod tests {
 
-    use super::DynamicMap;
+    use super::{DynamicMap, Place, Storage};
+
+    #[test]
+    fn one_property_does_not_need_buckets() {
+        let mut map = DynamicMap::new();
+        map.reserve(1);
+        map.insert(2u32, 8);
+        map.set_enumerable(&2, false);
+        map.insert(2, 9);
+        assert!(matches!(map.0.as_deref(), Some(Storage::One { .. })));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.next(0), None);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [2]);
+        let place = Place::default();
+        assert_eq!(map.get_from(&place, &2).unwrap().value, 9);
+        assert!(map.get_from(&place, &3).is_none());
+        assert!(map.remove(&3).is_none());
+        let mut copy = map.clone();
+        assert!(!copy.remove(&2).unwrap().enumerable);
+        assert!(copy.is_empty());
+        map.retain_keys(|k| *k == 2);
+        assert!(map.contains_key(&2));
+        map.retain_keys(|_| false);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn promotion_preserves_enumeration() {
+        // Compare with a table that had buckets from the start. Include collisions, insertions
+        // before the cursor, hiding the current property and removing it during a loop.
+        for first in 0u32..8 {
+            for second in 0u32..8 {
+                for change in 0..4 {
+                    let mut compact = DynamicMap::new();
+                    let mut full = DynamicMap::new();
+                    full.reserve(3);
+                    for map in [&mut compact, &mut full] {
+                        map.insert(first, 1);
+                        assert_eq!(map.next(0), Some(1));
+                        match change {
+                            1 => map.set_enumerable(&first, false),
+                            2 => assert_eq!(map.remove(&first).unwrap().value, 1),
+                            3 => map.retain_keys(|_| false),
+                            _ => {}
+                        }
+                        map.insert(second, 2);
+                    }
+                    for i in [1, 2, 0, 1, 2, 3] {
+                        assert_eq!(compact.key_at(i), full.key_at(i));
+                        assert_eq!(compact.value_at(i), full.value_at(i));
+                        assert_eq!(compact.next(i), full.next(i));
+                    }
+                    assert!(compact.keys().eq(full.keys()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_dynamic_map() {
