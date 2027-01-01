@@ -100,6 +100,9 @@ pub struct AvmStringInterner<'gc> {
     /// The last short strings. Movies can split a lot of lines with the same few numbers in most of
     /// them, and then have millions of parts at once.
     short: Gc<'gc, Box<[Lock<Option<ShortString<'gc>>>]>>,
+
+    /// Repeated full-range substrings can share a view, but shouldn't keep its source alive.
+    last_full: Gc<'gc, Lock<Option<GcWeak<'gc, AvmStringRepr<'gc>>>>>,
 }
 
 impl<'gc> AvmStringInterner<'gc> {
@@ -121,6 +124,7 @@ impl<'gc> AvmStringInterner<'gc> {
             interned,
             common,
             short: Gc::new(mc, short),
+            last_full: Gc::new(mc, Lock::new(None)),
         }
     }
 
@@ -161,11 +165,27 @@ impl<'gc> AvmStringInterner<'gc> {
         {
             (*s).into()
         } else if start_index == 0 && end_index == s.len() {
-            // Also the result of splitting a string when there was no delimiter.
-            s
+            self.full_view(mc, s)
         } else {
             AvmString::substring(mc, s, start_index, end_index)
         }
+    }
+
+    /// Even a full substring must be dependent. If this is already a view, reuse it.
+    #[inline(never)]
+    fn full_view(&self, mc: &Mutation<'gc>, s: AvmString<'gc>) -> AvmString<'gc> {
+        if s.is_dependent() {
+            return s;
+        }
+        let source = s.to_fully_owned(mc);
+        if let Some(view) = self.last_full.get().and_then(|weak| weak.upgrade(mc))
+            && view.owner().is_some_and(|owner| Gc::ptr_eq(owner, source))
+        {
+            return view.into();
+        }
+        let view = Gc::new(mc, AvmStringRepr::new_dependent(source, 0, s.len()));
+        self.last_full.unlock(mc).set(Some(Gc::downgrade(view)));
+        view.into()
     }
 
     /// Like `substring`, but tends to return the same string again if it's short. This is meant for
@@ -353,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn full_ranges_reuse_their_source() {
+    fn full_ranges_share_dependent_views() {
         gc_arena::arena::rootless_mutate(|mc| {
             let interner = Box::leak(Box::new(AvmStringInterner::new(mc)));
             let context = StringContext::from_parts(mc, interner);
@@ -362,12 +382,12 @@ mod tests {
                 let part = context.substring(s, 1..s.len());
                 assert!(part.is_dependent());
                 for source in [s, part] {
-                    assert!(is_shared(
-                        source,
-                        context.substring(source, 0..source.len())
-                    ));
+                    let view = context.substring(source, 0..source.len());
+                    assert_eq!(view, source);
+                    assert!(view.is_dependent());
+                    assert!(is_shared(view, context.substring(source, 0..source.len())));
                     let mut pieces = source.split_dependent(&context, b',');
-                    assert!(is_shared(source, pieces.next().unwrap()));
+                    assert!(is_shared(view, pieces.next().unwrap()));
                     assert!(pieces.next().is_none());
                 }
                 assert!(is_shared(context.empty(), context.substring(s, 1..1)));
