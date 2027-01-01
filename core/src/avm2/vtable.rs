@@ -35,8 +35,8 @@ struct VTableData<'gc> {
     /// slot_table is indexed by `slot_id`
     slot_table: Box<[SlotInfo<'gc>]>,
 
-    /// method_table is indexed by `disp_id`
-    method_table: Box<[ClassBoundMethod<'gc>]>,
+    /// Indexed by `disp_id`. A subclass that only adds slots shares this with its superclass.
+    method_table: Lock<Option<MethodTable<'gc>>>,
 }
 
 #[derive(Collect, Default)]
@@ -69,19 +69,19 @@ pub struct SlotInfo<'gc> {
     pub default_value: Value<'gc>,
 }
 
-// TODO: it would be nice to remove the Option-ness from `scope` field for this
-// to be more intuitive and cheaper
+type MethodTable<'gc> = Gc<'gc, Box<[ClassBoundMethod<'gc>]>>;
+
 #[derive(Collect, Clone)]
 #[collect(no_drop)]
 pub struct ClassBoundMethod<'gc> {
     pub super_class_obj: Option<ClassObject<'gc>>,
-    scope: Lock<Option<ScopeChain<'gc>>>,
+    scope: Option<ScopeChain<'gc>>,
     pub method: Method<'gc>,
 }
 
 impl<'gc> ClassBoundMethod<'gc> {
     pub fn scope(&self) -> ScopeChain<'gc> {
-        self.scope.get().expect("Scope should exists here")
+        self.scope.expect("Scope should exist here")
     }
 }
 
@@ -162,31 +162,35 @@ impl<'gc> VTable<'gc> {
             );
         }
 
-        let class_vtable = class.vtable(context).0;
-        let inherited = superclass_vtable
-            .as_ref()
-            .map_or(&[][..], |vtable| &vtable.0.method_table);
-        let method_table = class_vtable
-            .method_table
-            .iter()
-            .enumerate()
-            .map(|(disp_id, entry)| match inherited.get(disp_id) {
-                Some(inherited) if inherited.method == entry.method => inherited.clone(),
-                _ => ClassBoundMethod {
-                    super_class_obj,
-                    scope: Lock::new(Some(scope)),
-                    method: entry.method,
-                },
-            })
-            .collect();
+        let class_vtable = class.vtable(context);
+        let method_table = Self::inherited_methods(class, superclass_vtable).or_else(|| {
+            let inherited = superclass_vtable.map_or(&[][..], Self::methods);
+            let methods = class_vtable.methods();
+            if methods.is_empty() {
+                return None;
+            }
+            let entries = methods
+                .iter()
+                .enumerate()
+                .map(|(disp_id, entry)| match inherited.get(disp_id) {
+                    Some(inherited) if inherited.method == entry.method => inherited.clone(),
+                    _ => ClassBoundMethod {
+                        super_class_obj,
+                        scope: Some(scope),
+                        method: entry.method,
+                    },
+                })
+                .collect();
+            Some(Gc::new(context.gc(), entries))
+        });
         Ok(VTable(Gc::new(
             context.gc(),
             VTableData {
                 scope: Some(scope),
-                protected_namespace: class_vtable.protected_namespace,
-                traits: class_vtable.traits,
-                slot_table: class_vtable.slot_table.clone(),
-                method_table,
+                protected_namespace: class_vtable.0.protected_namespace,
+                traits: class_vtable.0.traits,
+                slot_table: class_vtable.0.slot_table.clone(),
+                method_table: Lock::new(method_table),
             },
         )))
     }
@@ -281,12 +285,29 @@ impl<'gc> VTable<'gc> {
             .is_some()
     }
 
-    pub fn get_method(self, disp_id: usize) -> Option<Method<'gc>> {
-        self.0.method_table.get(disp_id).cloned().map(|x| x.method)
+    fn inherited_methods(class: Class<'gc>, superclass: Option<Self>) -> Option<MethodTable<'gc>> {
+        let methods = superclass?.0.method_table.get()?;
+        if class.traits().iter().any(|t| t.as_method().is_some()) {
+            return None;
+        }
+        Some(methods)
     }
 
+    #[inline]
+    fn methods(self) -> &'gc [ClassBoundMethod<'gc>] {
+        self.0
+            .method_table
+            .get()
+            .map_or(&[], |table| Gc::as_ref(table).as_ref())
+    }
+
+    pub fn get_method(self, disp_id: usize) -> Option<Method<'gc>> {
+        self.get_full_method(disp_id).map(|entry| entry.method)
+    }
+
+    #[inline]
     pub fn get_full_method(self, disp_id: usize) -> Option<&'gc ClassBoundMethod<'gc>> {
-        Gc::as_ref(self.0).method_table.get(disp_id)
+        self.methods().get(disp_id)
     }
 
     pub fn slot_count(self) -> usize {
@@ -313,9 +334,14 @@ impl<'gc> VTable<'gc> {
     }
 
     pub fn replace_scopes_with(self, mc: &Mutation<'gc>, new_scope: ScopeChain<'gc>) {
-        let methods = field!(Gc::write(mc, self.0), VTableData, method_table).as_deref();
-        for i in 0..methods.len() {
-            unlock!(&methods[i], ClassBoundMethod, scope).set(Some(new_scope));
+        // During bootstrap only Object's table changes, not any tables inherited from it.
+        if let Some(table) = self.0.method_table.get() {
+            let mut methods = (*table).clone();
+            for entry in methods.iter_mut() {
+                entry.scope = Some(new_scope);
+            }
+            let table = Gc::new(mc, methods);
+            unlock!(Gc::write(mc, self.0), VTableData, method_table).set(Some(table));
         }
     }
 
@@ -429,6 +455,7 @@ impl<'gc> VTable<'gc> {
         let mut slot_metadata_table = HashMap::new();
         let mut disp_metadata_table = HashMap::new();
         let mut slot_table = Vec::new();
+        let inherited = Self::inherited_methods(defining_class_def, superclass_vtable);
         let mut method_table = Vec::new();
 
         // Subclasses cannot "override" slots in superclasses, so we only
@@ -443,7 +470,9 @@ impl<'gc> VTable<'gc> {
             slot_metadata_table = superclass_vtable.traits().slot_metadata_table.clone();
             disp_metadata_table = superclass_vtable.traits().disp_metadata_table.clone();
             slot_table.extend_from_slice(&superclass_vtable.0.slot_table);
-            method_table.extend_from_slice(&superclass_vtable.0.method_table);
+            if inherited.is_none() {
+                method_table.extend_from_slice(superclass_vtable.methods());
+            }
 
             first_slot_offset = superclass_vtable.slot_count();
 
@@ -466,7 +495,7 @@ impl<'gc> VTable<'gc> {
                 TraitKind::Method { method, .. } => {
                     let entry = ClassBoundMethod {
                         super_class_obj,
-                        scope: Lock::new(scope),
+                        scope,
                         method: *method,
                     };
                     match resolved_traits.get(trait_data.name()) {
@@ -498,7 +527,7 @@ impl<'gc> VTable<'gc> {
                 TraitKind::Getter { method, .. } => {
                     let entry = ClassBoundMethod {
                         super_class_obj,
-                        scope: Lock::new(scope),
+                        scope,
                         method: *method,
                     };
                     match resolved_traits.get_mut(trait_data.name()) {
@@ -539,7 +568,7 @@ impl<'gc> VTable<'gc> {
                 TraitKind::Setter { method, .. } => {
                     let entry = ClassBoundMethod {
                         super_class_obj,
-                        scope: Lock::new(scope),
+                        scope,
                         method: *method,
                     };
                     match resolved_traits.get_mut(trait_data.name()) {
@@ -687,7 +716,9 @@ impl<'gc> VTable<'gc> {
                 protected_namespace: defining_class_def.protected_namespace(),
                 traits: Gc::new(mc, traits),
                 slot_table: slot_table.into_boxed_slice(),
-                method_table: method_table.into_boxed_slice(),
+                method_table: Lock::new(inherited.or_else(|| {
+                    (!method_table.is_empty()).then(|| Gc::new(mc, method_table.into_boxed_slice()))
+                })),
             },
         )))
     }
@@ -787,5 +818,33 @@ fn trait_to_default_value<'gc>(trait_data: &Trait<'gc>) -> Value<'gc> {
         TraitKind::Const { default_value, .. } => *default_value,
         TraitKind::Class { .. } => Value::Null,
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScopeChain;
+    use crate::player::PlayerBuilder;
+    use crate::tag_utils::SwfMovieData;
+
+    #[test]
+    fn inherited_methods_keep_their_original_scopes() {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .build();
+        let mut player = player.lock().unwrap();
+        player.mutate_with_update_context(|context| {
+            let classes = context.avm2.classes();
+            let parent = classes.ioerror.instance_vtable();
+            let child = classes.eoferror.instance_vtable();
+            let original = parent.methods();
+            assert!(!original.is_empty());
+            assert!(std::ptr::eq(original, child.methods()));
+
+            let scope = ScopeChain::new(context.avm2.stage_domain());
+            parent.replace_scopes_with(context.gc(), scope);
+            assert!(!std::ptr::eq(original, parent.methods()));
+            assert!(std::ptr::eq(original, child.methods()));
+        });
     }
 }

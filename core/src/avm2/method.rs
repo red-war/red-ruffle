@@ -123,7 +123,7 @@ struct MethodData<'gc> {
     method_kind: MethodKind<'gc>,
 
     /// The parameter signature of this method.
-    signature: Vec<ParamConfig<'gc>>,
+    signature: Box<[ParamConfig<'gc>]>,
 
     /// The return type of this method, or None if the method does not coerce
     /// its return value.
@@ -222,7 +222,7 @@ impl<'gc> Method<'gc> {
             ));
         };
 
-        let mut signature = Vec::new();
+        let mut signature = Vec::with_capacity(method.params.len());
         for param in &method.params {
             signature.push(ParamConfig::from_abc_param(param, txunit, activation)?);
         }
@@ -283,7 +283,7 @@ impl<'gc> Method<'gc> {
                 num_locals: body.map_or(0, |body| body.num_locals),
                 max_stack: body.map_or(0, |body| body.max_stack),
                 method_kind,
-                signature,
+                signature: signature.into_boxed_slice(),
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
@@ -692,15 +692,15 @@ impl<'gc> MethodAssociation<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 struct ResolvedMethodInfo<'gc> {
-    param_config: Vec<ResolvedParamConfig<'gc>>,
+    param_config: Box<[ResolvedParamConfig<'gc>]>,
     return_type: Option<Class<'gc>>,
 }
 
 fn resolve_param_config<'gc>(
     activation: &mut Activation<'_, 'gc>,
     param_config: &[ParamConfig<'gc>],
-) -> Result<Vec<ResolvedParamConfig<'gc>>, Error<'gc>> {
-    let mut resolved_param_config = Vec::new();
+) -> Result<Box<[ResolvedParamConfig<'gc>]>, Error<'gc>> {
+    let mut resolved_param_config = Vec::with_capacity(param_config.len());
 
     for param in param_config {
         let resolved_class = if let Some(param_type_name) = param.param_type_name {
@@ -734,7 +734,7 @@ fn resolve_param_config<'gc>(
         });
     }
 
-    Ok(resolved_param_config)
+    Ok(resolved_param_config.into_boxed_slice())
 }
 
 fn resolve_return_type<'gc>(

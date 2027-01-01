@@ -25,7 +25,7 @@ use swf::error::AbcParseError;
 pub struct VerifiedMethodInfo<'gc> {
     pub parsed_code: Box<[Op<'gc>]>,
 
-    pub exceptions: Vec<Exception<'gc>>,
+    pub exceptions: Box<[Exception<'gc>]>,
 }
 
 #[derive(Collect)]
@@ -516,8 +516,8 @@ pub fn verify_method<'gc>(
 
     Ok(VerifiedMethodInfo {
         // This is kept for as long as the method is there, so it shouldn't have any unused room
-        parsed_code: verified_code.as_slice().into(),
-        exceptions: new_exceptions,
+        parsed_code: verified_code.into_boxed_slice(),
+        exceptions: new_exceptions.into_boxed_slice(),
     })
 }
 
