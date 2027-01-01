@@ -77,6 +77,10 @@ pub fn inspect(environment: &impl Environment) -> Result<(), libtest_mimic::Fail
         let keys = ["_id", "level", "data.name", "data.stored.1"];
         let units = find(inspector, "[_type=2]", &keys);
         assert_eq!(units.len(), 3);
+        // Overlapping paths still return each match once, in drawing order rather than query order.
+        assert_eq!(find(inspector, "[_id=3], [_type=2], [_id=1]", &keys), units);
+        assert_eq!(find(inspector, "[_id=2], #missing", &keys), units[1..2]);
+        assert_eq!(count(inspector, "#missing, #alsoMissing"), 0);
         let values = serde_json::json!({"_id": 2, "level": 12, "data.name": "oil well", "data.stored.1": 200});
         assert_eq!(units[1]["values"], values);
         assert_eq!(count(inspector, "[level>=12][data.name$=well]"), 2);

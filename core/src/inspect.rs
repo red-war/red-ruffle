@@ -26,6 +26,7 @@ use crate::display_object::{
 };
 use crate::events::TextControlCode;
 use crate::string::{AvmString, WStr, WString};
+use either::Either;
 use fnv::{FnvHashMap, FnvHashSet};
 use rand::SeedableRng;
 use rand::rngs::{SmallRng, SysRng};
@@ -322,7 +323,7 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
             lines.push_str(" hidden");
         }
         let children = self.children(object);
-        if level >= depth && !children.is_empty() {
+        if level >= depth && children.len() != 0 {
             let _ = write!(lines, " +{}", children.len());
         }
         lines.push('\n');
@@ -451,13 +452,20 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
     }
 
     /// The parts of an object that can be seen at the moment, except for its own drawing.
-    fn children(&self, object: DisplayObject<'gc>) -> Vec<DisplayObject<'gc>> {
+    fn children(
+        &self,
+        object: DisplayObject<'gc>,
+    ) -> impl DoubleEndedIterator<Item = DisplayObject<'gc>> + ExactSizeIterator + use<'gc> {
+        // The render iterator already holds a snapshot. A selector can walk thousands of
+        // containers, so don't allocate a second copy of each list.
         if let Some(button) = object.as_avm2_button() {
             let state = button.get_state_child(button.state().into());
-            return state.into_iter().collect();
+            Either::Left(state.into_iter())
+        } else if let Some(container) = object.as_container() {
+            Either::Right(container.iter_render_list())
+        } else {
+            Either::Left(None.into_iter())
         }
-        let container = object.as_container();
-        container.map_or_else(Vec::new, |container| container.iter_render_list().collect())
     }
 
     /// The object in front of all others at this place of the stage, as far as it can be seen.
@@ -478,7 +486,7 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
         {
             return None;
         }
-        let children = self.children(object);
+        let children: Vec<_> = self.children(object).collect();
         for (i, child) in children.iter().enumerate().rev() {
             let is_covered = children[..i].iter().any(|mask| {
                 let range = mask.depth() + 1..=mask.clip_depth();
@@ -525,7 +533,7 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
     /// The same without the masks of the containers around it.
     fn unmasked_bounds(&self, object: DisplayObject<'gc>) -> Option<Rectangle<Twips>> {
         let children = self.children(object);
-        let mut bounds = if children.is_empty() {
+        let mut bounds = if children.len() == 0 {
             object.debug_rect_bounds()
         } else {
             // What the container has drawn itself
@@ -1050,11 +1058,14 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
     /// Everything that fits, unless it's hidden, in the order that it's drawn.
     fn find_all(&mut self, selector: &Selector) -> Vec<DisplayObject<'gc>> {
         let stage = self.stage();
+        if let [path] = selector.paths.as_slice() {
+            return self.follow(stage, path);
+        }
         let mut found = Vec::new();
         for path in &selector.paths {
             found.extend(self.follow(stage, path));
         }
-        if selector.paths.len() > 1 {
+        if found.len() > 1 {
             self.sort_by_place(&mut found);
             found.dedup_by_key(|object| object.as_ptr());
         }
@@ -1062,9 +1073,13 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
     }
 
     fn sort_by_place(&self, objects: &mut [DisplayObject<'gc>]) {
-        let mut places = FnvHashMap::default();
-        self.add_places(self.stage(), &mut places);
-        objects.sort_by_key(|object| places.get(&object.as_ptr()).copied());
+        // Usually only a few of the objects on the stage matched.
+        let mut places = objects
+            .iter()
+            .map(|object| (object.as_ptr(), None))
+            .collect();
+        self.add_places(self.stage(), &mut places, &mut 0);
+        objects.sort_by_key(|object| places[&object.as_ptr()]);
     }
 
     /// Everything that a path leads to from here.
@@ -1095,8 +1110,10 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
                 }
             }
             // There can be several ways to the same object
-            let mut seen = FnvHashSet::default();
-            next.retain(|object: &DisplayObject<'gc>| seen.insert(object.as_ptr()));
+            if next.len() > 1 {
+                let mut seen = FnvHashSet::default();
+                next.retain(|object: &DisplayObject<'gc>| seen.insert(object.as_ptr()));
+            }
             if let Some(place) = &step.place {
                 // Children of several containers can be interleaved in the drawing.
                 if several
@@ -1113,7 +1130,9 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
                 {
                     self.sort_by_place(&mut next);
                 }
-                next = self.at_place(&next, place).into_iter().collect();
+                let chosen = self.at_place(&next, place);
+                next.clear();
+                next.extend(chosen);
             }
             found = next;
         }
@@ -1162,7 +1181,7 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
 
     fn add_fitting(
         &mut self,
-        objects: Vec<DisplayObject<'gc>>,
+        objects: impl IntoIterator<Item = DisplayObject<'gc>>,
         step: &Step,
         found: &mut Vec<DisplayObject<'gc>>,
     ) {
@@ -1190,15 +1209,19 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
         }
     }
 
-    /// Notes the order that everything within the object is drawn in.
+    /// Notes the relative drawing order of the matches, leaving detached objects unnumbered.
     fn add_places(
         &self,
         object: DisplayObject<'gc>,
-        places: &mut FnvHashMap<*const DisplayObjectPtr, usize>,
+        places: &mut FnvHashMap<*const DisplayObjectPtr, Option<usize>>,
+        next: &mut usize,
     ) {
         for child in self.children(object) {
-            places.insert(child.as_ptr(), places.len());
-            self.add_places(child, places);
+            if let Some(place) = places.get_mut(&child.as_ptr()) {
+                *place = Some(*next);
+                *next += 1;
+            }
+            self.add_places(child, places, next);
         }
     }
 
@@ -1372,7 +1395,7 @@ impl<'a, 'gc> Inspector<'a, 'gc> {
 
         let kind = Condition::BuiltInClass(self.class_names(object).pop()?);
         let mut contents = Vec::new();
-        for child in self.children(object).into_iter().take(MAX_PARTS) {
+        for child in self.children(object).take(MAX_PARTS) {
             for condition in self.lasting_conditions(child) {
                 let step = Step {
                     relation: Relation::Child,

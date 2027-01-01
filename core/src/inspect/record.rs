@@ -96,7 +96,6 @@ impl<'gc> Inspector<'_, 'gc> {
             if let Some(kind) = self.row_kind(row) {
                 let others: Vec<_> = self
                     .children(parent)
-                    .into_iter()
                     .filter(|other| other.visible() && !DisplayObject::ptr_eq(*other, row))
                     .filter(|other| self.fits(*other, &kind))
                     .collect();
@@ -151,7 +150,7 @@ impl<'gc> Inspector<'_, 'gc> {
                 break;
             }
             // The first ones come first
-            let children = self.children(object).into_iter().rev();
+            let children = self.children(object).rev();
             objects.extend(children.filter(|child| child.visible()));
         }
         texts
