@@ -142,7 +142,10 @@ pub fn index_of<'gc>(
     let start_index = string_index(args.get_f64(1), this.len());
 
     this.slice(start_index..)
-        .and_then(|s| s.find(&pattern))
+        .and_then(|s| match pattern.len() {
+            1 => s.find(pattern.at(0)),
+            _ => s.find(&pattern),
+        })
         .map(|i| i + start_index)
         .map(Value::from_usize_lossy)
         .map(Ok)
@@ -171,9 +174,12 @@ pub fn last_index_of<'gc>(
         },
     };
 
-    this.slice(..start_index)
-        .unwrap_or(&this)
-        .rfind(&pattern)
+    let text = this.slice(..start_index).unwrap_or(&this);
+    let found = match pattern.len() {
+        1 => text.rfind(pattern.at(0)),
+        _ => text.rfind(&pattern),
+    };
+    found
         .map(Value::from_usize_lossy)
         .map(Ok)
         .unwrap_or_else(|| Ok((-1).into())) // Not found
@@ -452,6 +458,11 @@ pub fn split<'gc>(
                 .map(|c| activation.strings().make_char(c))
                 .collect()
         }
+    } else if delimiter.len() == 1 {
+        // Use the code-unit searcher rather than comparing slices at every position.
+        this.split_dependent(activation.strings(), delimiter.at(0))
+            .take(limit.get())
+            .collect()
     } else {
         this.split_dependent(activation.strings(), delimiter.as_wstr())
             .take(limit.get())
