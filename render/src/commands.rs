@@ -103,37 +103,66 @@ impl CommandList {
         let mut offset = offset_of(to_previous);
         let mut commands = Vec::with_capacity(self.commands.len());
         for command in &self.commands {
-            let mut command = command.clone();
-            match &mut command {
+            let moved = |transform: &Transform| Transform {
+                matrix: offset * transform.matrix,
+                ..transform.clone()
+            };
+            commands.push(match command {
                 Command::Motion(new) => {
                     to_previous = *new;
                     offset = offset_of(to_previous);
                     continue;
                 }
-                Command::RenderBitmap { transform, .. }
-                | Command::RenderStage3D { transform, .. }
-                | Command::RenderShape { transform, .. } => {
-                    transform.matrix = offset * transform.matrix;
-                }
-                Command::DrawRect { matrix, .. }
-                | Command::DrawLine { matrix, .. }
-                | Command::DrawLineRect { matrix, .. } => *matrix = offset * *matrix,
-                Command::Blend(commands, _) => {
-                    *commands = commands.in_between_from(progress, to_previous);
+                // Build nested lists from the originals. Cloning a whole subtree first would
+                // copy each bitmap and shape handle again for every layer around it.
+                Command::Blend(inner, mode) => {
+                    Command::Blend(inner.in_between_from(progress, to_previous), mode.clone())
                 }
                 Command::RenderAlphaMask {
                     maskee_commands,
                     mask_commands,
-                } => {
-                    *maskee_commands = maskee_commands.in_between_from(progress, to_previous);
-                    *mask_commands = mask_commands.in_between_from(progress, to_previous);
-                }
+                } => Command::RenderAlphaMask {
+                    maskee_commands: maskee_commands.in_between_from(progress, to_previous),
+                    mask_commands: mask_commands.in_between_from(progress, to_previous),
+                },
+                Command::RenderBitmap {
+                    bitmap,
+                    transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                } => Command::RenderBitmap {
+                    bitmap: bitmap.clone(),
+                    transform: moved(transform),
+                    smoothing: *smoothing,
+                    pixel_snapping: *pixel_snapping,
+                    region: *region,
+                },
+                Command::RenderStage3D { bitmap, transform } => Command::RenderStage3D {
+                    bitmap: bitmap.clone(),
+                    transform: moved(transform),
+                },
+                Command::RenderShape { shape, transform } => Command::RenderShape {
+                    shape: shape.clone(),
+                    transform: moved(transform),
+                },
+                Command::DrawRect { color, matrix } => Command::DrawRect {
+                    color: *color,
+                    matrix: offset * *matrix,
+                },
+                Command::DrawLine { color, matrix } => Command::DrawLine {
+                    color: *color,
+                    matrix: offset * *matrix,
+                },
+                Command::DrawLineRect { color, matrix } => Command::DrawLineRect {
+                    color: *color,
+                    matrix: offset * *matrix,
+                },
                 Command::PushMask
                 | Command::ActivateMask
                 | Command::DeactivateMask
-                | Command::PopMask => {}
-            }
-            commands.push(command);
+                | Command::PopMask => command.clone(),
+            });
         }
         Self {
             commands,
@@ -334,4 +363,43 @@ pub enum Command {
 
     /// See `CommandHandler::motion`.
     Motion(Matrix),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_motion_is_local_to_each_list() {
+        let shift = |x| Matrix::translate(Twips::new(x), Twips::ZERO);
+        let mut contents = CommandList::new();
+        contents.draw_rect(Color::WHITE, shift(6));
+        contents.motion(shift(-8));
+        contents.draw_line(Color::RED, shift(10));
+        let mut mask = CommandList::new();
+        mask.draw_line_rect(Color::BLACK, shift(4));
+        let mut layer = CommandList::new();
+        layer.render_alpha_mask(contents, mask);
+        let mut scene = CommandList::new();
+        scene.motion(shift(20));
+        let mode = RenderBlendMode::Builtin(BlendMode::Multiply);
+        scene.blend(layer, mode.clone());
+        scene.draw_rect(Color::RED, shift(8));
+
+        let original = scene.clone();
+        for (progress, parent, inner) in [(0.0, 20, -8), (0.5, 10, -4), (1.0, 0, 0)] {
+            let mut contents = CommandList::new();
+            contents.draw_rect(Color::WHITE, shift(6 + parent));
+            contents.draw_line(Color::RED, shift(10 + inner));
+            let mut mask = CommandList::new();
+            mask.draw_line_rect(Color::BLACK, shift(4 + parent));
+            let mut layer = CommandList::new();
+            layer.render_alpha_mask(contents, mask);
+            let mut expected = CommandList::new();
+            expected.blend(layer, mode.clone());
+            expected.draw_rect(Color::RED, shift(8 + parent));
+            assert_eq!(scene.in_between(progress), expected);
+        }
+        assert_eq!(scene, original);
+    }
 }
