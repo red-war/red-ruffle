@@ -2638,6 +2638,23 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let mut cur_index = cur_index as u32;
 
         let object_reg = self.local_register(object_register);
+        // Within a vector or array the receiver stays the same. Recheck the storage on every
+        // iteration: the loop can change its length or leave holes in it.
+        if let Value::Object(obj) = object_reg
+            && index_register != object_register
+        {
+            let next = if let Some(vector) = obj.as_vector_storage() {
+                ((cur_index as usize) < vector.length()).then_some(cur_index + 1)
+            } else {
+                obj.as_array_storage()
+                    .and_then(|array| array.get_next_enumerant(cur_index as usize))
+                    .map(|index| index as u32)
+            };
+            if let Some(next) = next {
+                self.set_local_register(index_register, next);
+                return Ok(true);
+            }
+        }
         let mut result_value = object_reg;
         let mut object = None;
 
@@ -2737,6 +2754,17 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 .expect("Primitives always have a prototype"),
         };
 
+        // No need to turn an in-range index into a property name and back again. Out-of-range
+        // indices still use the normal lookup (including the prototype).
+        let index = cur_index as usize - 1;
+        let element = if let Some(vector) = object.as_vector_storage() {
+            vector.get_optional(index)
+        } else {
+            object.as_array_storage().and_then(|array| array.get(index))
+        };
+        if let Some(element) = element {
+            return Ok(element);
+        }
         object.get_enumerant_value(cur_index as u32, self)
     }
 
